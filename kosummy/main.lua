@@ -45,7 +45,7 @@ local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Screen = Device.screen
 
-local PLUGIN_VERSION = "2.6.0"
+local PLUGIN_VERSION = "2.6.1"
 local SCHEMA_VERSION = 1
 
 ---------------------------------------------------------------------------
@@ -590,7 +590,8 @@ end
 -- bytes do JPEG, hex de 8 chars minúsculo (contrato com o Constela).
 ---------------------------------------------------------------------------
 
-local COVER_SYNC_LIMIT = 20 -- uploads e downloads por sincronização
+local COVER_SYNC_LIMIT = 5 -- uploads/downloads por sync MANUAL
+local COVER_HASH_BUDGET = 30 -- capas novas hasheadas por sync manual
 local COVER_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
 
 -- FNV-1a 32 bits em Lua 5.1 puro (sem bitwise): o xor é só no byte
@@ -674,7 +675,7 @@ end
 
 -- Baixa uma URL seguindo redirecionamentos. Devolve conteúdo ou nil+erro.
 -- Separado pra poder ser simulado nos testes (KoSummy._http_get).
-local function http_get(url)
+local function http_get(url, timeout)
     local current = url
     for _ = 1, 6 do
         local is_https = current:sub(1, 8) == "https://"
@@ -688,7 +689,7 @@ local function http_get(url)
         if not ok_ltn or not ltn12 then
             return nil, "biblioteca de rede indisponível neste KOReader"
         end
-        http.TIMEOUT = 20
+        http.TIMEOUT = timeout or 20
         local chunks = {}
         local ok_req, result, code, headers = pcall(http.request, {
             url = current,
@@ -890,7 +891,11 @@ end
 function EspacoLeituras:load_data()
     if self.data then return self.data end
     for _, path in ipairs(self:data_candidates()) do
-        local content = read_file(path)
+        if allow_hash == false then
+        state.deferred = true -- hash fica pra próxima sincronização
+        return state
+    end
+    local content = read_file(path)
         if content then
             local decoded = json.decode(content)
             if decoded and type(decoded.books) == "table" then
@@ -1436,7 +1441,7 @@ end
 -- ("atualizado" quando já estamos na versão mais nova).
 local function fetch_github_update()
     local getter = KoSummy._http_get or http_get
-    local body, err = getter(github_update_url())
+    local body, err = getter(github_update_url(), 8)
     if not body then
         return nil, err or "sem resposta da rede", "erro"
     end
@@ -2397,9 +2402,9 @@ end
 
 -- Requisição HTTPS genérica. Devolve código, corpo ou nil + erro.
 -- Mockável nos testes via KoSummy._sync_http(method,url,headers,body).
-local function sync_http_request(method, url, headers, body)
+local function sync_http_request(method, url, headers, body, timeout)
     if KoSummy._sync_http then
-        return KoSummy._sync_http(method, url, headers, body)
+        return KoSummy._sync_http(method, url, headers, body, timeout)
     end
     local ok, https = pcall(require, "ssl.https")
     if not ok or not https then
@@ -2409,7 +2414,7 @@ local function sync_http_request(method, url, headers, body)
     if not ok_ltn or not ltn12 then
         return nil, "biblioteca de rede indisponível neste KOReader"
     end
-    https.TIMEOUT = 60
+    https.TIMEOUT = timeout or 20
     local chunks = {}
     local ok_req, result, code = pcall(https.request, {
         url = url,
@@ -2491,8 +2496,8 @@ end
 --            book.updatedAt ou "")
 -- Só sobe JPEG válido de até 2 MB (PNG/inválida/grande demais é
 -- ignorada e contada; sem conversão nem redimensionamento — a capa
--- existente já é ~240x360/360x540). Até 20 uploads + 20 downloads
--- por sincronização, lendo primeiro (última reading), depois
+-- existente já é ~240x360/360x540). Até 5 uploads + 5 downloads
+-- por sincronização manual, lendo primeiro (última reading), depois
 -- book.updatedAt mais recente; o resto fica pra próxima. Falha de
 -- rede numa capa pula e conta, sem quebrar o sync de dados e sem
 -- marcar coverSync/base daquela capa. Download nunca apaga a capa
@@ -2511,7 +2516,7 @@ end
 
 -- Estado da capa local de um livro mesclado, usando o info local
 -- (cover/campos locais de antes da mescla).
-local function local_cover_state(book, info)
+local function local_cover_state(book, info, allow_hash)
     local probe = { id = book.id, cover = info and info.cover or nil }
     local path = find_cover_file(probe)
     if not path then return { has_cover = false } end
@@ -2564,7 +2569,7 @@ local function cover_upload(book, candidate, token, now, updates)
     local url = cover_sync_url(book.id)
     for attempt = 1, 2 do
         local code, body = sync_http_request(
-            "GET", url, sync_headers(token), nil)
+            "GET", url, sync_headers(token), nil, 15)
         local sha = nil
         if code == 200 then
             local envelope = json and json.decode(body or "") or nil
@@ -2583,7 +2588,7 @@ local function cover_upload(book, candidate, token, now, updates)
             sha = sha,
         })
         local put_code = sync_http_request(
-            "PUT", url, sync_headers(token, put_body), put_body)
+            "PUT", url, sync_headers(token, put_body), put_body, 15)
         if put_code == 200 or put_code == 201 then
             book.coverSync = { hash = hash, updatedAt = now }
             update.coverBaseHash = hash
@@ -2603,7 +2608,7 @@ local function cover_download(book, token, updates)
     local remote = valid_cover_sync(book.coverSync)
     if not remote then return false end
     local code, body = sync_http_request(
-        "GET", cover_sync_url(book.id), sync_headers(token), nil)
+        "GET", cover_sync_url(book.id), sync_headers(token), nil, 15)
     if code ~= 200 then return false end -- 404 inclusive: pula
     local envelope = json and json.decode(body or "") or nil
     if type(envelope) ~= "table" then return false end
@@ -2613,7 +2618,7 @@ local function cover_download(book, token, updates)
         bytes = b64_decode(envelope.content)
     elseif type(envelope.download_url) == "string" then
         local dl_code, dl_body = sync_http_request(
-            "GET", envelope.download_url, sync_headers(token), nil)
+            "GET", envelope.download_url, sync_headers(token), nil, 15)
         if dl_code == 200 then bytes = dl_body end
     end
     if not bytes or validate_cover_image(bytes) ~= "jpg" then
@@ -2653,14 +2658,38 @@ local function cover_download(book, token, updates)
     return true
 end
 
-local function sync_covers(merged, local_info, token, now)
+local function sync_covers(merged, local_info, token, now, opts)
     local report = { uploaded = 0, downloaded = 0, remaining = 0,
                      ignored = 0, failed = 0 }
     local updates = {}
     local candidates = {}
+    local cover_limit = (opts and opts.cover_limit)
+        or COVER_SYNC_LIMIT
+    -- Prioridade ANTES de hashear: lendo primeiro, recentes depois.
+    -- Assim o orçamento de hash vai pras capas que importam e o
+    -- resto nem é lido nesta sincronização (nunca travar a tela).
+    local ordered = {}
     for _, book in ipairs(merged.books or {}) do
+        ordered[#ordered + 1] = book
+    end
+    table.sort(ordered, function(a, b)
+        local ra, rb = latest_reading(a), latest_reading(b)
+        local la = ra ~= nil and ra.status == "lendo"
+        local lb = rb ~= nil and rb.status == "lendo"
+        if la ~= lb then return la end
+        local ua, ub = a.updatedAt or "", b.updatedAt or ""
+        if ua ~= ub then return ua > ub end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    local hashed = 0
+    for _, book in ipairs(ordered) do
         local info = local_info[tostring(book.id)]
-        local local_state = local_cover_state(book, info)
+        local local_state = local_cover_state(
+            book, info, hashed < COVER_HASH_BUDGET)
+        if local_state.cache_update then hashed = hashed + 1 end
+        if local_state.deferred then
+            report.remaining = report.remaining + 1
+        else
         local remote = valid_cover_sync(book.coverSync)
         local base = info and valid_cover_hash(info.coverBaseHash)
         local local_hash = local_state.hash
@@ -2705,6 +2734,7 @@ local function sync_covers(merged, local_info, token, now)
         elseif local_state.unusable and not remote_won then
             report.ignored = report.ignored + 1
         end
+        end
     end
     -- Lendo primeiro, depois book.updatedAt mais recente.
     table.sort(candidates, function(a, b)
@@ -2715,7 +2745,7 @@ local function sync_covers(merged, local_info, token, now)
     local uploads, downloads = 0, 0
     for _, candidate in ipairs(candidates) do
         if candidate.action == "upload" then
-            if uploads >= COVER_SYNC_LIMIT then
+            if uploads >= cover_limit then
                 report.remaining = report.remaining + 1
             else
                 uploads = uploads + 1
@@ -2728,7 +2758,7 @@ local function sync_covers(merged, local_info, token, now)
                 end
             end
         else
-            if downloads >= COVER_SYNC_LIMIT then
+            if downloads >= cover_limit then
                 report.remaining = report.remaining + 1
             else
                 downloads = downloads + 1
@@ -2755,7 +2785,7 @@ end
 
 -- Núcleo bloqueante do sync (GET → mescla → PUT, retry 409/422).
 -- Devolve true + relatório ou false + mensagem amigável.
-function EspacoLeituras:do_sync()
+function EspacoLeituras:do_sync(opts)
     local token = self.data.syncToken
     local local_state = build_sync_state(self.data)
     local local_ids = {}
@@ -2823,8 +2853,16 @@ function EspacoLeituras:do_sync()
         -- Capas depois da mescla e antes do PUT final: coverSync
         -- novo viaja no mesmo PUT; falha numa capa não quebra os
         -- dados (só conta no relatório).
-        local covers, cover_updates = sync_covers(
-            merged, local_cover_info, token, synced_at)
+        -- Capas SÓ no sync manual: na automática (abertura) elas
+        -- bloqueavam a tela por minutos (hash + dezenas de
+        -- requisições sequenciais). Dados sempre sincronizam.
+        local covers = { uploaded = 0, downloaded = 0,
+                         remaining = 0, ignored = 0, failed = 0 }
+        local cover_updates = {}
+        if opts and opts.covers then
+            covers, cover_updates = sync_covers(
+                merged, local_cover_info, token, synced_at, opts)
+        end
         local unchanged = code == 200
             and canonical_encode(sync_comparable(merged))
                 == canonical_encode(remote_state)
@@ -2947,7 +2985,8 @@ function EspacoLeituras:sync_now(manual)
         self._syncing = true
         self._last_sync_attempt = os.time()
         local ok, success, result = pcall(function()
-            return self:do_sync()
+            return self:do_sync({ covers = manual,
+                cover_limit = COVER_SYNC_LIMIT })
         end)
         self._syncing = false
         if not ok then
