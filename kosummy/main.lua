@@ -3,7 +3,7 @@ KoSummy — a biblioteca pessoal do Gus dentro do KOReader.
 
 Capas, biblioteca em grade, resenhas, constelação de emoções,
 check-ins guiados, estatísticas, registro automático ao ler, sincronização bidirecional com o
-Constela (GitHub, mescla sem um apagar o outro) e
+Constela (GitHub, mescla sem um apagar o outro, capas incluídas) e
 auto-atualização pelo GitHub (com Wi-Fi, ao abrir) ou via
 Kodrop (main.lua + _meta.lua novos depositados em documents/
 são detectados ao abrir)
@@ -45,7 +45,7 @@ local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Screen = Device.screen
 
-local PLUGIN_VERSION = "2.5.0"
+local PLUGIN_VERSION = "2.6.0"
 local SCHEMA_VERSION = 1
 
 ---------------------------------------------------------------------------
@@ -511,6 +511,11 @@ end
 -- pra pasta de dados/configurações do KOReader (fora do código, então
 -- sobrevive à atualização do plugin).
 local function cover_write_dirs()
+    -- Nos testes fora do Kindle, KoSummy._cover_write_dirs aponta
+    -- pra uma pasta temporária (nunca gravar na pasta do plugin).
+    if type(KoSummy._cover_write_dirs) == "table" then
+        return KoSummy._cover_write_dirs
+    end
     local dirs = { plugin_dir() .. "/capas" }
     local dd = data_dir()
     if dd then dirs[#dirs + 1] = dd .. "/kosummy-capas" end
@@ -575,6 +580,96 @@ local function validate_cover_image(content)
     end
     return nil, "o link não devolveu uma imagem JPEG/PNG "
         .. "(pode ser uma página, não a imagem direta)"
+end
+
+---------------------------------------------------------------------------
+-- Capas sincronizadas (v2.6.0): cada capa JPEG viaja como arquivo
+-- separado capas/<id>.jpg no repo privado constela-dados (Contents
+-- API, mesmo token do sync) e o biblioteca-sync.json guarda só
+-- book.coverSync = { hash, updatedAt }. Hash = FNV-1a 32 bits dos
+-- bytes do JPEG, hex de 8 chars minúsculo (contrato com o Constela).
+---------------------------------------------------------------------------
+
+local COVER_SYNC_LIMIT = 20 -- uploads e downloads por sincronização
+local COVER_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
+
+-- FNV-1a 32 bits em Lua 5.1 puro (sem bitwise): o xor é só no byte
+-- baixo e a multiplicação pelo primo é decomposta pra nunca passar
+-- de 2^53 (precisão exata do double): hash = lo24 + hi8*2^24, e
+-- hi8*primo*2^24 mod 2^32 = (hi8*primo mod 256)*2^24.
+-- Vetor: fnv1a_hex("hello") == "4f9f2cab".
+local function fnv1a_hex(data)
+    local hash = 2166136261 -- offset basis
+    for i = 1, #data do
+        local low = hash % 256
+        local byte = data:byte(i)
+        local xored, bit, a, b = 0, 1, low, byte
+        for _ = 1, 8 do
+            local abit, bbit = a % 2, b % 2
+            if abit ~= bbit then xored = xored + bit end
+            a = (a - abit) / 2
+            b = (b - bbit) / 2
+            bit = bit * 2
+        end
+        hash = hash - low + xored
+        local lo24 = hash % 16777216
+        local hi8 = math.floor(hash / 16777216)
+        hash = (lo24 * 16777619
+            + (hi8 * 16777619 % 256) * 16777216) % 4294967296
+    end
+    local digits = "0123456789abcdef"
+    local out = {}
+    for i = 8, 1, -1 do
+        local d = hash % 16
+        out[i] = digits:sub(d + 1, d + 1)
+        hash = (hash - d) / 16
+    end
+    return table.concat(out)
+end
+
+local function url_encode_component(value)
+    return (tostring(value):gsub("[^%w%-%._~]", function(c)
+        return string.format("%%%02X", c:byte())
+    end))
+end
+
+local function cover_sync_url(book_id)
+    return "https://api.github.com/repos/megusand/"
+        .. "constela-dados/contents/capas/"
+        .. url_encode_component(book_id) .. ".jpg"
+end
+
+-- coverSync válido ou nil (cópia normalizada: hash minúsculo).
+local function valid_cover_sync(value)
+    if type(value) ~= "table" then return nil end
+    if type(value.hash) ~= "string" then return nil end
+    local hash = value.hash:lower()
+    if not hash:match("^[0-9a-f]+$") then return nil end
+    return {
+        hash = hash,
+        updatedAt = type(value.updatedAt) == "string"
+            and value.updatedAt or "",
+    }
+end
+
+-- Mescla do coverSync: NÃO segue o vencedor do livro; vence o
+-- updatedAt maior (empate: hash maior). Ausência nunca apaga.
+local function pick_cover_sync(local_cs, remote_cs)
+    local a = valid_cover_sync(local_cs)
+    local b = valid_cover_sync(remote_cs)
+    if not a then return b end
+    if not b then return a end
+    if a.updatedAt ~= b.updatedAt then
+        return a.updatedAt > b.updatedAt and a or b
+    end
+    return a.hash >= b.hash and a or b
+end
+
+local function valid_cover_hash(value)
+    if type(value) ~= "string" then return nil end
+    local hash = value:lower()
+    if hash:match("^[0-9a-f]+$") then return hash end
+    return nil
 end
 
 -- Baixa uma URL seguindo redirecionamentos. Devolve conteúdo ou nil+erro.
@@ -757,6 +852,16 @@ local function sanitize_data(data)
            and book.cover:sub(1, 5) == "data:" then
             book.cover = nil
             book.needsCover = true
+        end
+        -- Campos da capa sincronizada: coverSync viaja no sync;
+        -- coverBaseHash/coverLocalHash/coverLocalUpdatedAt são
+        -- locais (base da última capa em comum, cache do hash do
+        -- arquivo local e quando a capa local foi obtida).
+        book.coverSync = valid_cover_sync(book.coverSync)
+        book.coverBaseHash = valid_cover_hash(book.coverBaseHash)
+        book.coverLocalHash = valid_cover_hash(book.coverLocalHash)
+        if type(book.coverLocalUpdatedAt) ~= "string" then
+            book.coverLocalUpdatedAt = nil
         end
     end
     if type(data.manualDays) ~= "table" then data.manualDays = {} end
@@ -1462,13 +1567,17 @@ function KoSummy:check_updates()
 end
 
 ---------------------------------------------------------------------------
--- Sincronização bidirecional Constela ⇄ KoSummy (v2.5.0)
+-- Sincronização bidirecional Constela ⇄ KoSummy (v2.6.0)
 --
 -- Repo privado megusand/constela-dados, arquivo biblioteca-sync.json,
 -- GitHub Contents API (ver SYNC-SPEC.md no projeto do Constela).
 -- Mescla por união de ids com updatedAt maior vencendo, tombstones,
--- resenha divergente preservada em reviewAlt + conflicts, capa local
--- NUNCA entra no sync nem é apagada pela mescla (só coverUrl viaja).
+-- resenha divergente preservada em reviewAlt + conflicts. Desde a
+-- v2.6.0 as capas também sincronizam: arquivo separado
+-- capas/<id>.jpg no mesmo repo + book.coverSync {hash, updatedAt}
+-- no JSON (ver sync_covers). A capa local nunca é apagada pela
+-- mescla; cover/coverData e os campos locais de capa nunca entram
+-- no payload (só coverUrl e coverSync viajam).
 -- Token: arquivo kosummy-sync-token.txt depositado via Kodrop é
 -- consumido pra dentro dos dados locais (fora da exportação e do
 -- sync) e o depósito é apagado. Token nunca é mostrado nem logado.
@@ -1725,7 +1834,9 @@ local KNOWN_FIELDS = {
         shelf=true, notes=true, coverUrl=true, updatedAt=true,
         createdAt=true, readings=true, checkins=true,
         autoRegistered=true, pagesSource=true, cover=true,
-        coverData=true, coverSource=true, needsCover=true },
+        coverData=true, coverSource=true, needsCover=true,
+        coverSync=true, coverBaseHash=true, coverLocalHash=true,
+        coverLocalUpdatedAt=true },
     reading = { id=true, bookId=true, status=true, isReread=true,
         start=true, ["end"]=true, startYear=true, startMonth=true,
         startDay=true, endYear=true, endMonth=true, endDay=true,
@@ -1894,11 +2005,17 @@ local function merge_by_id(local_list, remote_list, merge_fn)
     return result
 end
 
+-- Fora do payload do sync: capa local e campos locais de capa.
+-- coverSync FICA (é o registro da capa no repo), normalizado.
 local function strip_local_cover_fields(book)
     book.cover = nil
     book.coverData = nil
     book.coverSource = nil
     book.needsCover = nil
+    book.coverBaseHash = nil
+    book.coverLocalHash = nil
+    book.coverLocalUpdatedAt = nil
+    book.coverSync = valid_cover_sync(book.coverSync)
     return book
 end
 
@@ -1911,9 +2028,16 @@ local function merge_book(local_b, remote_b, ctx)
     remote_b.readings, remote_b.checkins = nil, nil
     strip_local_cover_fields(local_b)
     strip_local_cover_fields(remote_b)
+    -- coverSync tem mescla própria (updatedAt maior, empate hash
+    -- maior, ausência nunca apaga) e não influencia quem vence o
+    -- livro: sai antes do pick_winner e volta no resultado.
+    local merged_cover_sync = pick_cover_sync(local_b.coverSync,
+                                              remote_b.coverSync)
+    local_b.coverSync, remote_b.coverSync = nil, nil
     local winner, loser = pick_winner(local_b, remote_b)
     local result = winner
     result.id = local_b.id
+    result.coverSync = merged_cover_sync
     fill_unknown_fields(result, loser, "book")
     fill_empty(result, loser, "coverUrl")
     result.readings = merge_by_id(local_readings, remote_readings,
@@ -2152,13 +2276,19 @@ end
 -- comentários, changes, fileMap, settings. Livro novo vindo do
 -- sync sem capa local fica com placeholder + needsCover, e o
 -- coverUrl dele fica guardado.
-function EspacoLeituras:apply_merged_state(merged)
+-- cover_updates (opcional): campos locais de capa decididos pela
+-- fase de capas do sync (base/cache atualizados, capa baixada);
+-- valor false limpa o campo. Vencem a preservação do estado antigo.
+function EspacoLeituras:apply_merged_state(merged, cover_updates)
     local local_cover = {}
     for _, book in ipairs(self.data.books or {}) do
         local_cover[tostring(book.id)] = {
             cover = book.cover,
             coverSource = book.coverSource,
             needsCover = book.needsCover,
+            coverBaseHash = book.coverBaseHash,
+            coverLocalHash = book.coverLocalHash,
+            coverLocalUpdatedAt = book.coverLocalUpdatedAt,
         }
     end
     for _, book in ipairs(merged.books or {}) do
@@ -2179,6 +2309,23 @@ function EspacoLeituras:apply_merged_state(merged)
                 book.needsCover = nil
             else
                 book.needsCover = true
+            end
+        end
+        -- Campos locais de capa sobrevivem à mescla como a capa.
+        if info then
+            book.coverBaseHash = info.coverBaseHash
+            book.coverLocalHash = info.coverLocalHash
+            book.coverLocalUpdatedAt = info.coverLocalUpdatedAt
+        end
+        local update = cover_updates
+            and cover_updates[tostring(book.id)]
+        if update then
+            for field, value in pairs(update) do
+                if value == false then
+                    book[field] = nil
+                else
+                    book[field] = value
+                end
             end
         end
         if type(book.readings) ~= "table" then book.readings = {} end
@@ -2321,6 +2468,281 @@ local function github_error_message(code, body)
     return msg .. ". Tenta de novo daqui a pouco."
 end
 
+---------------------------------------------------------------------------
+-- Fase de capas do sync (v2.6.0), depois da mescla e antes do PUT
+-- final do biblioteca-sync.json (coverSync novo viaja no mesmo PUT).
+--
+-- Por livro: localHash = FNV-1a dos bytes da capa local JPEG
+-- (coverLocalHash é cache: com cache presente e arquivo .jpg, não
+-- relê os 287 arquivos a cada sync; capa trocada na mão via Kodrop
+-- por cima de uma já cacheada só é percebida se baixar por link,
+-- extrair de novo ou apagar o cache — limitação conhecida).
+-- base = coverBaseHash (última capa em comum com o repo),
+-- remote = book.coverSync já mesclado.
+--   localHash == remote.hash        -> em dia, base = localHash
+--   upload   se localHash e (!remote ou localHash ~= remote.hash)
+--            e (localHash ~= base ou !remote)
+--            e o remoto não venceu o conflito
+--   download se remote e remote.hash ~= base
+--            e remote.hash ~= localHash
+--            e (sem capa local ou o remoto venceu o conflito)
+--   remoto vence o conflito se remote.hash ~= base e
+--            remote.updatedAt > (coverLocalUpdatedAt ou
+--            book.updatedAt ou "")
+-- Só sobe JPEG válido de até 2 MB (PNG/inválida/grande demais é
+-- ignorada e contada; sem conversão nem redimensionamento — a capa
+-- existente já é ~240x360/360x540). Até 20 uploads + 20 downloads
+-- por sincronização, lendo primeiro (última reading), depois
+-- book.updatedAt mais recente; o resto fica pra próxima. Falha de
+-- rede numa capa pula e conta, sem quebrar o sync de dados e sem
+-- marcar coverSync/base daquela capa. Download nunca apaga a capa
+-- local se falhar ou o arquivo não existir (404 pula).
+-- Devolve relatório + updates de campos locais por id (pra
+-- apply_merged_state; false limpa o campo).
+---------------------------------------------------------------------------
+
+local function cover_file_size(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local size = f:seek("end")
+    f:close()
+    return size
+end
+
+-- Estado da capa local de um livro mesclado, usando o info local
+-- (cover/campos locais de antes da mescla).
+local function local_cover_state(book, info)
+    local probe = { id = book.id, cover = info and info.cover or nil }
+    local path = find_cover_file(probe)
+    if not path then return { has_cover = false } end
+    local state = { has_cover = true, path = path }
+    local size = cover_file_size(path)
+    if size and size > COVER_UPLOAD_MAX_BYTES then
+        state.unusable = true -- grande demais pra subir
+        return state
+    end
+    local cache = info and valid_cover_hash(info.coverLocalHash)
+    if cache and path:lower():sub(-4) == ".jpg" then
+        state.hash = cache -- bytes lidos só se for subir mesmo
+        return state
+    end
+    local content = read_file(path)
+    if not content then
+        state.unusable = true
+        return state
+    end
+    if #content > COVER_UPLOAD_MAX_BYTES
+       or validate_cover_image(content) ~= "jpg" then
+        -- PNG local não sobe como .jpg (sem conversão simples e
+        -- segura no KOReader); inválida/pequena demais idem.
+        state.unusable = true
+        return state
+    end
+    state.hash = fnv1a_hex(content)
+    state.bytes = content
+    state.cache_update = state.hash
+    return state
+end
+
+local function cover_upload(book, candidate, token, now, updates)
+    local bytes = candidate.bytes or read_file(candidate.path)
+    if not bytes or #bytes > COVER_UPLOAD_MAX_BYTES
+       or validate_cover_image(bytes) ~= "jpg" then
+        return false
+    end
+    -- O cache pode estar velho (arquivo trocado na mão): quem sobe
+    -- é o hash dos bytes reais, não o presumido na decisão.
+    local hash = fnv1a_hex(bytes)
+    local update = updates[tostring(book.id)] or {}
+    updates[tostring(book.id)] = update
+    update.coverLocalHash = hash
+    local remote = valid_cover_sync(book.coverSync)
+    if remote and remote.hash == hash then
+        update.coverBaseHash = hash -- já estava lá, nada a subir
+        return "already"
+    end
+    local url = cover_sync_url(book.id)
+    for attempt = 1, 2 do
+        local code, body = sync_http_request(
+            "GET", url, sync_headers(token), nil)
+        local sha = nil
+        if code == 200 then
+            local envelope = json and json.decode(body or "") or nil
+            if type(envelope) ~= "table"
+               or type(envelope.sha) ~= "string" then
+                return false
+            end
+            sha = envelope.sha
+        elseif code ~= 404 then
+            return false
+        end
+        local put_body = canonical_encode({
+            message = "KoSummy capa " .. tostring(book.id)
+                .. " " .. now,
+            content = b64_encode(bytes),
+            sha = sha,
+        })
+        local put_code = sync_http_request(
+            "PUT", url, sync_headers(token, put_body), put_body)
+        if put_code == 200 or put_code == 201 then
+            book.coverSync = { hash = hash, updatedAt = now }
+            update.coverBaseHash = hash
+            return true
+        elseif (put_code == 409 or put_code == 422)
+               and attempt == 1 then
+            -- Alguém subiu a mesma capa no meio: relê o sha e
+            -- tenta uma vez mais.
+        else
+            return false
+        end
+    end
+    return false
+end
+
+local function cover_download(book, token, updates)
+    local remote = valid_cover_sync(book.coverSync)
+    if not remote then return false end
+    local code, body = sync_http_request(
+        "GET", cover_sync_url(book.id), sync_headers(token), nil)
+    if code ~= 200 then return false end -- 404 inclusive: pula
+    local envelope = json and json.decode(body or "") or nil
+    if type(envelope) ~= "table" then return false end
+    local bytes = nil
+    if type(envelope.content) == "string"
+       and envelope.content ~= "" then
+        bytes = b64_decode(envelope.content)
+    elseif type(envelope.download_url) == "string" then
+        local dl_code, dl_body = sync_http_request(
+            "GET", envelope.download_url, sync_headers(token), nil)
+        if dl_code == 200 then bytes = dl_body end
+    end
+    if not bytes or validate_cover_image(bytes) ~= "jpg" then
+        return false
+    end
+    -- Arquivo no repo tem que ser a capa que o coverSync anuncia;
+    -- senão não sobrescreve a capa local com outra coisa.
+    if fnv1a_hex(bytes) ~= remote.hash then return false end
+    local filename = tostring(book.id) .. ".jpg"
+    local written = nil
+    for _, dir in ipairs(cover_write_dirs()) do
+        ensure_dir(dir)
+        local path = dir .. "/" .. filename
+        if write_file(path, bytes) then
+            written = path
+            break
+        end
+    end
+    if not written then return false end
+    -- Uma capa velha num caminho procurado antes do gravado
+    -- esconderia a nova: remove as sombras (a substituição é o
+    -- objetivo do download; se não der pra apagar, fica a velha
+    -- na tela até a próxima troca manual).
+    local probe = { id = book.id, cover = "capas/" .. filename }
+    for _, path in ipairs(cover_search_paths(probe)) do
+        if path == written then break end
+        if file_exists(path) then os.remove(path) end
+    end
+    local update = updates[tostring(book.id)] or {}
+    updates[tostring(book.id)] = update
+    update.cover = "capas/" .. filename
+    update.coverSource = "sync"
+    update.needsCover = false
+    update.coverBaseHash = remote.hash
+    update.coverLocalHash = remote.hash
+    update.coverLocalUpdatedAt = remote.updatedAt
+    return true
+end
+
+local function sync_covers(merged, local_info, token, now)
+    local report = { uploaded = 0, downloaded = 0, remaining = 0,
+                     ignored = 0, failed = 0 }
+    local updates = {}
+    local candidates = {}
+    for _, book in ipairs(merged.books or {}) do
+        local info = local_info[tostring(book.id)]
+        local local_state = local_cover_state(book, info)
+        local remote = valid_cover_sync(book.coverSync)
+        local base = info and valid_cover_hash(info.coverBaseHash)
+        local local_hash = local_state.hash
+        local local_stamp = (info and info.coverLocalUpdatedAt)
+            or book.updatedAt or ""
+        local remote_won = remote ~= nil and remote.hash ~= base
+            and remote.updatedAt > local_stamp
+        local action = nil
+        if local_hash and remote and local_hash == remote.hash then
+            if base ~= local_hash then
+                local update = updates[tostring(book.id)] or {}
+                updates[tostring(book.id)] = update
+                update.coverBaseHash = local_hash
+            end
+        elseif local_hash
+               and (not remote or local_hash ~= remote.hash)
+               and (local_hash ~= base or not remote)
+               and not remote_won then
+            action = "upload"
+        elseif remote and remote.hash ~= base
+               and remote.hash ~= local_hash
+               and (not local_state.has_cover or remote_won) then
+            action = "download"
+        end
+        if local_state.cache_update
+           and (not info
+                or info.coverLocalHash ~= local_state.cache_update)
+           and action ~= "download" then
+            local update = updates[tostring(book.id)] or {}
+            updates[tostring(book.id)] = update
+            update.coverLocalHash = local_state.cache_update
+        end
+        if action then
+            local reading = latest_reading(book)
+            candidates[#candidates + 1] = {
+                book = book, action = action,
+                path = local_state.path, bytes = local_state.bytes,
+                lendo = reading ~= nil
+                    and reading.status == "lendo",
+                updated = book.updatedAt or "",
+            }
+        elseif local_state.unusable and not remote_won then
+            report.ignored = report.ignored + 1
+        end
+    end
+    -- Lendo primeiro, depois book.updatedAt mais recente.
+    table.sort(candidates, function(a, b)
+        if a.lendo ~= b.lendo then return a.lendo end
+        if a.updated ~= b.updated then return a.updated > b.updated end
+        return tostring(a.book.id) < tostring(b.book.id)
+    end)
+    local uploads, downloads = 0, 0
+    for _, candidate in ipairs(candidates) do
+        if candidate.action == "upload" then
+            if uploads >= COVER_SYNC_LIMIT then
+                report.remaining = report.remaining + 1
+            else
+                uploads = uploads + 1
+                local ok = cover_upload(candidate.book, candidate,
+                                        token, now, updates)
+                if ok == true then
+                    report.uploaded = report.uploaded + 1
+                elseif ok ~= "already" then
+                    report.failed = report.failed + 1
+                end
+            end
+        else
+            if downloads >= COVER_SYNC_LIMIT then
+                report.remaining = report.remaining + 1
+            else
+                downloads = downloads + 1
+                if cover_download(candidate.book, token, updates) then
+                    report.downloaded = report.downloaded + 1
+                else
+                    report.failed = report.failed + 1
+                end
+            end
+        end
+    end
+    return report, updates
+end
+
 local function sync_comparable(state)
     return {
         books = state.books or {},
@@ -2339,6 +2761,17 @@ function EspacoLeituras:do_sync()
     local local_ids = {}
     for _, book in ipairs(local_state.books) do
         local_ids[tostring(book.id)] = true
+    end
+    -- Info local de capa (antes da mescla tirar os campos locais):
+    -- a fase de capas decide com ela e o apply preserva/atualiza.
+    local local_cover_info = {}
+    for _, book in ipairs(self.data.books or {}) do
+        local_cover_info[tostring(book.id)] = {
+            cover = book.cover,
+            coverBaseHash = book.coverBaseHash,
+            coverLocalHash = book.coverLocalHash,
+            coverLocalUpdatedAt = book.coverLocalUpdatedAt,
+        }
     end
     local last_error = nil
     for _ = 1, 3 do
@@ -2387,6 +2820,11 @@ function EspacoLeituras:do_sync()
             lastSyncAt = self.data.lastSyncAt,
             now = synced_at,
         })
+        -- Capas depois da mescla e antes do PUT final: coverSync
+        -- novo viaja no mesmo PUT; falha numa capa não quebra os
+        -- dados (só conta no relatório).
+        local covers, cover_updates = sync_covers(
+            merged, local_cover_info, token, synced_at)
         local unchanged = code == 200
             and canonical_encode(sync_comparable(merged))
                 == canonical_encode(remote_state)
@@ -2431,7 +2869,7 @@ function EspacoLeituras:do_sync()
                     arrived = arrived + 1
                 end
             end
-            self:apply_merged_state(merged)
+            self:apply_merged_state(merged, cover_updates)
             self.data.lastSyncAt = synced_at
             -- O que estava pendente de exportar já foi sincronizado.
             self.data.changes = {
@@ -2449,6 +2887,11 @@ function EspacoLeituras:do_sync()
                 created = code == 404,
                 unchanged = unchanged,
                 new_conflicts = report.new_conflicts,
+                covers_uploaded = covers.uploaded,
+                covers_downloaded = covers.downloaded,
+                covers_remaining = covers.remaining,
+                covers_ignored = covers.ignored,
+                covers_failed = covers.failed,
             }
         end
     end
@@ -2528,12 +2971,37 @@ function EspacoLeituras:sync_now(manual)
                 if result.created then
                     text = text .. ".\n\nCriei o arquivo de "
                         .. "sincronização no GitHub agora."
-                elseif result.unchanged then
+                elseif result.unchanged
+                       and not (result.covers_downloaded
+                                and result.covers_downloaded > 0) then
                     text = text .. ".\n\nJá tava tudo igual dos "
                         .. "dois lados, nada precisou mudar."
                 else
                     text = text .. ".\n\nKindle e Constela "
                         .. "conversando sem um apagar o outro."
+                end
+                local up = result.covers_uploaded or 0
+                local down = result.covers_downloaded or 0
+                local rest = result.covers_remaining or 0
+                local ignored = result.covers_ignored or 0
+                local failed = result.covers_failed or 0
+                if up + down + rest + ignored + failed > 0 then
+                    text = text .. "\n\nCapas: " .. up
+                        .. " enviada(s), " .. down .. " baixada(s)"
+                    if rest > 0 then
+                        text = text .. ", " .. rest
+                            .. " restante(s) pra próxima "
+                            .. "sincronização"
+                    end
+                    if ignored > 0 then
+                        text = text .. ", " .. ignored
+                            .. " ignorada(s) (PNG ou grande demais)"
+                    end
+                    if failed > 0 then
+                        text = text .. ", " .. failed
+                            .. " falha(s) (tenta de novo na próxima)"
+                    end
+                    text = text .. "."
                 end
                 show_info(text, 6)
             end
@@ -2823,6 +3291,12 @@ function EspacoLeituras:extract_embedded_cover(book)
                 if pcall(function() scaled:writeJPG(path) end)
                    and file_exists(path) then
                     book.cover = "capas/" .. tostring(book.id) .. ".jpg"
+                    -- Capa nova local: carimba pra decisão de
+                    -- conflito e cacheia o hash pra subir no sync.
+                    book.coverLocalUpdatedAt = now_iso()
+                    local content = read_file(path)
+                    book.coverLocalHash = content
+                        and fnv1a_hex(content) or nil
                     saved = true
                     break
                 end
@@ -2832,6 +3306,8 @@ function EspacoLeituras:extract_embedded_cover(book)
                 if pcall(function() scaled:writePNG(path) end)
                    and file_exists(path) then
                     book.cover = "capas/" .. tostring(book.id) .. ".png"
+                    book.coverLocalUpdatedAt = now_iso()
+                    book.coverLocalHash = nil -- PNG não sincroniza
                     saved = true
                     break
                 end
@@ -3955,6 +4431,9 @@ function KoSummy:download_cover(book, url, callback)
         book.coverSource = "link"
         book.coverUrl = url
         book.needsCover = nil
+        book.coverLocalUpdatedAt = now_iso()
+        book.coverLocalHash = ext == "jpg"
+            and fnv1a_hex(content) or nil
         stamp(book)
         -- registra pra Summy saber na exportação
         local updates = self.data.changes.bookUpdates
@@ -4422,8 +4901,10 @@ function KoSummy:show_about()
                         .. "importar suas alterações no espaço.\n"
                         .. "• Sincronizar conversa com o Constela pelo "
                         .. "GitHub: mescla os dois lados sem um apagar "
-                        .. "o outro (capas do Kindle ficam aqui, só o "
-                        .. "link da capa viaja). Ao abrir com Wi-Fi ele "
+                        .. "o outro, capas incluídas (até 20 enviadas "
+                        .. "e 20 baixadas por vez, livro lendo "
+                        .. "primeiro; capa em PNG ou maior que 2 MB "
+                        .. "fica só aqui). Ao abrir com Wi-Fi ele "
                         .. "tenta sozinho; o botão Sincronizar força "
                         .. "na hora. O token vai num arquivo "
                         .. "kosummy-sync-token.txt mandado pelo Kodrop "
@@ -6013,6 +6494,12 @@ KoSummy._internals = {
     b64_decode_pure = b64_decode_pure,
     token_search_dirs = token_search_dirs,
     sync_url = SYNC_URL,
+    fnv1a_hex = fnv1a_hex,
+    cover_sync_url = cover_sync_url,
+    valid_cover_sync = valid_cover_sync,
+    pick_cover_sync = pick_cover_sync,
+    sync_covers = sync_covers,
+    cover_sync_limit = COVER_SYNC_LIMIT,
 }
 
 return KoSummy
