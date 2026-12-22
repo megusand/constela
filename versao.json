@@ -1,6 +1,6 @@
 {
-  "versionCode": 7,
-  "versionName": "0.3.0",
+  "versionCode": 8,
+  "versionName": "0.4.0",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Novidade: Roleta da TBR! Não sabe o que ler? Gira a roleta na tela Quero ler e deixa as estrelas decidirem."
+  "notes": "Novidade: sincronização com o KoSummy do Kindle! Em Sobre → Sincronização, cole seu token do GitHub e a biblioteca passa a se mesclar dos dois lados, sem um apagar o outro."
 }

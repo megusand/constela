@@ -2,8 +2,9 @@
 KoSummy — a biblioteca pessoal do Gus dentro do KOReader.
 
 Capas, biblioteca em grade, resenhas, constelação de emoções,
-check-ins guiados, estatísticas, registro automático ao ler
-e auto-atualização pelo GitHub (com Wi-Fi, ao abrir) ou via
+check-ins guiados, estatísticas, registro automático ao ler, sincronização bidirecional com o
+Constela (GitHub, mescla sem um apagar o outro) e
+auto-atualização pelo GitHub (com Wi-Fi, ao abrir) ou via
 Kodrop (main.lua + _meta.lua novos depositados em documents/
 são detectados ao abrir)
 (abriu um livro novo, ele entra como "lendo"; o progresso é anotado
@@ -44,7 +45,7 @@ local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Screen = Device.screen
 
-local PLUGIN_VERSION = "2.4.0"
+local PLUGIN_VERSION = "2.5.0"
 local SCHEMA_VERSION = 1
 
 ---------------------------------------------------------------------------
@@ -425,8 +426,18 @@ local function today()
     return os.date("%Y-%m-%d")
 end
 
+-- Carimbos em UTC com Z: é o formato que o Constela usa, e a
+-- mescla da sincronização compara updatedAt como string. Hora
+-- local do Kindle (UTC-3) faria edição do Constela parecer
+-- sempre 3h mais nova que a do Kindle.
 local function now_iso()
-    return os.date("%Y-%m-%dT%H:%M:%S")
+    return os.date("!%Y-%m-%dT%H:%M:%SZ")
+end
+
+-- Quem edita carimba updatedAt=agora no item editado (spec sync).
+local function stamp(item)
+    if type(item) == "table" then item.updatedAt = now_iso() end
+    return item
 end
 
 local function file_exists(path)
@@ -668,6 +679,8 @@ local function empty_data()
         changes = { checkins = {}, readingUpdates = {}, newBooks = {},
                     bookUpdates = {}, bookDeletions = {}, progress = {} },
         fileMap = {},
+        tombstones = {},
+        conflicts = {},
         localSeq = 0,
         settings = { autoRegister = true },
         autoState = { notified = {}, finishPrompted = {} },
@@ -731,6 +744,21 @@ local function sanitize_data(data)
     end
     data.emotions = only_tables(data.emotions)
     data.comments = only_tables(data.comments)
+    data.tombstones = only_tables(data.tombstones)
+    data.conflicts = only_tables(data.conflicts)
+    if type(data.syncToken) ~= "string" or data.syncToken == "" then
+        data.syncToken = nil
+    end
+    if type(data.lastSyncAt) ~= "string" then data.lastSyncAt = nil end
+    for _, book in ipairs(data.books) do
+        -- Capa base64 nunca mora nos dados locais do Kindle.
+        book.coverData = nil
+        if type(book.cover) == "string"
+           and book.cover:sub(1, 5) == "data:" then
+            book.cover = nil
+            book.needsCover = true
+        end
+    end
     if type(data.manualDays) ~= "table" then data.manualDays = {} end
     if type(data.fileMap) ~= "table" then data.fileMap = {} end
     if type(data.settings) ~= "table" then data.settings = {} end
@@ -831,6 +859,10 @@ end
 -- Substitui a base local pela biblioteca importada, preservando as
 -- alterações ainda não exportadas (elas continuam em changes).
 function EspacoLeituras:apply_library(library)
+    local had_tombstones = type(library.tombstones) == "table"
+        and #library.tombstones > 0
+    local had_conflicts = type(library.conflicts) == "table"
+        and #library.conflicts > 0
     library = sanitize_data(library)
     -- Livros criados no Kindle (automáticos ou manuais) ainda não
     -- exportados NÃO somem na importação: voltam pra estante local.
@@ -856,6 +888,10 @@ function EspacoLeituras:apply_library(library)
     self.data.emotions = library.emotions or {}
     self.data.comments = library.comments or {}
     self.data.manualDays = library.manualDays or {}
+    -- Token, lastSyncAt e (se o arquivo importado não trouxer)
+    -- tombstones/conflicts locais sobrevivem à importação.
+    if had_tombstones then self.data.tombstones = library.tombstones end
+    if had_conflicts then self.data.conflicts = library.conflicts end
     self.data.importedAt = library.exportedAt or now_iso()
     self.data.schemaVersion = library.schemaVersion or SCHEMA_VERSION
 end
@@ -863,6 +899,58 @@ end
 function EspacoLeituras:next_local_id()
     self.data.localSeq = (self.data.localSeq or 0) + 1
     return -self.data.localSeq
+end
+
+-- IDs novos sincronizáveis (spec): "k" + os.time() em base36 +
+-- sequência local em base36 + aleatório. Nunca colide com os ids
+-- numéricos antigos nem com os "c..." do Constela. O next_local_id
+-- numérico continua só pros registros internos de exportação.
+pcall(function()
+    math.randomseed(os.time() + math.floor(os.clock() * 1000))
+end)
+
+local function base36(n)
+    local digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    n = math.floor(math.abs(tonumber(n) or 0))
+    if n == 0 then return "0" end
+    local out = ""
+    while n > 0 do
+        local d = n % 36
+        out = digits:sub(d + 1, d + 1) .. out
+        n = math.floor(n / 36)
+    end
+    return out
+end
+
+function EspacoLeituras:new_sync_id()
+    self.data.localSeq = (self.data.localSeq or 0) + 1
+    local rand = ""
+    local chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    for _ = 1, 4 do
+        local i = math.random(1, #chars)
+        rand = rand .. chars:sub(i, i)
+    end
+    return "k" .. base36(os.time()) .. base36(self.data.localSeq)
+        .. rand
+end
+
+-- Exclusão gera tombstone pra propagar na sincronização (spec).
+function EspacoLeituras:add_tombstone(kind, id, book_id)
+    if type(self.data.tombstones) ~= "table" then
+        self.data.tombstones = {}
+    end
+    local deleted_at = now_iso()
+    for _, tomb in ipairs(self.data.tombstones) do
+        if tomb.kind == kind and tostring(tomb.id) == tostring(id) then
+            tomb.deletedAt = deleted_at
+            if book_id ~= nil then tomb.bookId = book_id end
+            return tomb
+        end
+    end
+    local tomb = { kind = kind, id = id, deletedAt = deleted_at }
+    if book_id ~= nil then tomb.bookId = book_id end
+    self.data.tombstones[#self.data.tombstones + 1] = tomb
+    return tomb
 end
 
 function EspacoLeituras:pending_changes_count()
@@ -1374,6 +1462,1144 @@ function KoSummy:check_updates()
 end
 
 ---------------------------------------------------------------------------
+-- Sincronização bidirecional Constela ⇄ KoSummy (v2.5.0)
+--
+-- Repo privado megusand/constela-dados, arquivo biblioteca-sync.json,
+-- GitHub Contents API (ver SYNC-SPEC.md no projeto do Constela).
+-- Mescla por união de ids com updatedAt maior vencendo, tombstones,
+-- resenha divergente preservada em reviewAlt + conflicts, capa local
+-- NUNCA entra no sync nem é apagada pela mescla (só coverUrl viaja).
+-- Token: arquivo kosummy-sync-token.txt depositado via Kodrop é
+-- consumido pra dentro dos dados locais (fora da exportação e do
+-- sync) e o depósito é apagado. Token nunca é mostrado nem logado.
+---------------------------------------------------------------------------
+
+local SYNC_URL = "https://api.github.com/repos/megusand/"
+    .. "constela-dados/contents/biblioteca-sync.json"
+
+local function deep_copy(value, seen)
+    if type(value) ~= "table" then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+    local out = {}
+    seen[value] = out
+    for k, v in pairs(value) do
+        out[deep_copy(k, seen)] = deep_copy(v, seen)
+    end
+    return out
+end
+
+-- JSON canônico (chaves ordenadas, compacto): serve pra comparar
+-- estados (idempotência / pular PUT sem mudança), desempate
+-- determinístico da mescla e montar o corpo do PUT sem depender
+-- de como o rapidjson ordena chaves ou codifica tabela vazia.
+-- Tabela vazia vira [] (no formato sync, vazios são listas:
+-- readings/checkins/emotions/tombstones/conflicts).
+local function canonical_encode(value)
+    local parts = {}
+    local function enc(v)
+        local tv = type(v)
+        if tv == "nil" then
+            parts[#parts + 1] = "null"
+        elseif tv == "boolean" then
+            parts[#parts + 1] = tostring(v)
+        elseif tv == "number" then
+            if v ~= v or v == math.huge or v == -math.huge then
+                parts[#parts + 1] = "null"
+            elseif v == math.floor(v) and math.abs(v) < 1e15 then
+                parts[#parts + 1] = string.format("%d", v)
+            else
+                parts[#parts + 1] = string.format("%.14g", v)
+            end
+        elseif tv == "string" then
+            parts[#parts + 1] = '"' .. v:gsub('[%z\1-\31\\"]',
+                function(c)
+                    if c == '"' then return '\\"' end
+                    if c == '\\' then return '\\\\' end
+                    if c == '\n' then return '\\n' end
+                    if c == '\r' then return '\\r' end
+                    if c == '\t' then return '\\t' end
+                    return string.format('\\u%04x', c:byte())
+                end) .. '"'
+        elseif tv == "table" then
+            local n = #v
+            local count, is_array = 0, true
+            for k in pairs(v) do
+                count = count + 1
+                if type(k) ~= "number" or k < 1 or k > n
+                   or k ~= math.floor(k) then
+                    is_array = false
+                end
+            end
+            if is_array and count == n then
+                parts[#parts + 1] = "["
+                for i = 1, n do
+                    if i > 1 then parts[#parts + 1] = "," end
+                    enc(v[i])
+                end
+                parts[#parts + 1] = "]"
+            else
+                local keys = {}
+                for k in pairs(v) do keys[#keys + 1] = k end
+                table.sort(keys, function(a, b)
+                    return tostring(a) < tostring(b)
+                end)
+                parts[#parts + 1] = "{"
+                for i, k in ipairs(keys) do
+                    if i > 1 then parts[#parts + 1] = "," end
+                    enc(tostring(k))
+                    parts[#parts + 1] = ":"
+                    enc(v[k])
+                end
+                parts[#parts + 1] = "}"
+            end
+        else
+            parts[#parts + 1] = "null"
+        end
+    end
+    enc(value)
+    return table.concat(parts)
+end
+
+---------------------------------------------------------------------------
+-- Base64: mime.b64/unb64 do LuaSocket quando existir (o KOReader
+-- traz LuaSocket), com fallback em Lua puro testado.
+---------------------------------------------------------------------------
+
+local B64_ALPHABET =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local B64_VALUES = {}
+for i = 1, #B64_ALPHABET do
+    B64_VALUES[B64_ALPHABET:sub(i, i)] = i - 1
+end
+
+local function b64_encode_pure(data)
+    local parts = {}
+    local n = #data
+    local i = 1
+    while i + 2 <= n do
+        local a, b, c = data:byte(i, i + 2)
+        local triple = a * 65536 + b * 256 + c
+        local d1 = math.floor(triple / 262144)
+        local d2 = math.floor(triple / 4096) % 64
+        local d3 = math.floor(triple / 64) % 64
+        local d4 = triple % 64
+        parts[#parts + 1] = B64_ALPHABET:sub(d1 + 1, d1 + 1)
+            .. B64_ALPHABET:sub(d2 + 1, d2 + 1)
+            .. B64_ALPHABET:sub(d3 + 1, d3 + 1)
+            .. B64_ALPHABET:sub(d4 + 1, d4 + 1)
+        i = i + 3
+    end
+    local remaining = n - i + 1
+    if remaining == 1 then
+        local a = data:byte(i)
+        local d1 = math.floor(a / 4)
+        local d2 = (a % 4) * 16
+        parts[#parts + 1] = B64_ALPHABET:sub(d1 + 1, d1 + 1)
+            .. B64_ALPHABET:sub(d2 + 1, d2 + 1) .. "=="
+    elseif remaining == 2 then
+        local a, b = data:byte(i, i + 1)
+        local triple = a * 65536 + b * 256
+        local d1 = math.floor(triple / 262144)
+        local d2 = math.floor(triple / 4096) % 64
+        local d3 = math.floor(triple / 64) % 64
+        parts[#parts + 1] = B64_ALPHABET:sub(d1 + 1, d1 + 1)
+            .. B64_ALPHABET:sub(d2 + 1, d2 + 1)
+            .. B64_ALPHABET:sub(d3 + 1, d3 + 1) .. "="
+    end
+    return table.concat(parts)
+end
+
+local function b64_decode_pure(text)
+    local clean = tostring(text or ""):gsub("%s+", "")
+    local parts = {}
+    local buffer, bits = 0, 0
+    for i = 1, #clean do
+        local ch = clean:sub(i, i)
+        if ch == "=" then break end
+        local value = B64_VALUES[ch]
+        if value == nil then return nil end
+        buffer = buffer * 64 + value
+        bits = bits + 6
+        if bits >= 8 then
+            bits = bits - 8
+            local byte = math.floor(buffer / (2 ^ bits)) % 256
+            parts[#parts + 1] = string.char(byte)
+            buffer = buffer % (2 ^ bits)
+        end
+    end
+    return table.concat(parts)
+end
+
+local function b64_encode(data)
+    if not KoSummy._force_pure_b64 then
+        local ok, mime = pcall(require, "mime")
+        if ok and mime and mime.b64 then
+            local ok2, out = pcall(mime.b64, data)
+            if ok2 and type(out) == "string" and out ~= "" then
+                return (out:gsub("%s+", ""))
+            end
+        end
+    end
+    return b64_encode_pure(data)
+end
+
+local function b64_decode(text)
+    local clean = tostring(text or ""):gsub("%s+", "")
+    if not KoSummy._force_pure_b64 then
+        local ok, mime = pcall(require, "mime")
+        if ok and mime and mime.unb64 then
+            local ok2, out = pcall(mime.unb64, clean)
+            if ok2 and type(out) == "string" then return out end
+        end
+    end
+    return b64_decode_pure(clean)
+end
+
+---------------------------------------------------------------------------
+-- Mescla (função pura, mesma lógica do Constela — ver SYNC-SPEC.md)
+---------------------------------------------------------------------------
+
+-- Carimbo comparável do item; ausente = "1970" (spec).
+local function item_stamp(item)
+    if type(item) == "table" then
+        if type(item.updatedAt) == "string" and item.updatedAt ~= "" then
+            return item.updatedAt
+        end
+        if type(item.createdAt) == "string" and item.createdAt ~= "" then
+            return item.createdAt
+        end
+    end
+    return "1970"
+end
+
+local function is_empty_value(v)
+    return v == nil or v == ""
+        or (type(v) == "table" and next(v) == nil)
+end
+
+-- Vencedor/perdedor entre dois itens de mesmo id (cópias).
+-- updatedAt maior vence; empate: quem já guarda a resenha do outro
+-- em reviewAlt é a mescla já resolvida e vence (convergência);
+-- senão desempate determinístico pelo JSON canônico (os dois
+-- aparelhos chegam no mesmo vencedor sem depender do lado).
+local function pick_winner(local_item, remote_item)
+    local ls, rs = item_stamp(local_item), item_stamp(remote_item)
+    if ls ~= rs then
+        if ls > rs then return local_item, remote_item end
+        return remote_item, local_item
+    end
+    if type(local_item.review) == "string"
+       and type(remote_item.review) == "string"
+       and local_item.review ~= remote_item.review then
+        if local_item.reviewAlt == remote_item.review then
+            return local_item, remote_item
+        end
+        if remote_item.reviewAlt == local_item.review then
+            return remote_item, local_item
+        end
+    end
+    if canonical_encode(local_item) >= canonical_encode(remote_item) then
+        return local_item, remote_item
+    end
+    return remote_item, local_item
+end
+
+-- Preenche campo vazio do vencedor com o do perdedor (coverUrl e
+-- campos que um lado não edita: resenha/emoções no Kindle).
+local function fill_empty(winner, loser, field)
+    if is_empty_value(winner[field])
+       and not is_empty_value(loser[field]) then
+        winner[field] = deep_copy(loser[field])
+    end
+end
+
+
+-- Campos conhecidos de cada item; o resto é campo desconhecido
+-- (veio de uma versão mais nova do outro lado) e é preservado
+-- mesmo quando o vencedor é o outro item (spec).
+local KNOWN_FIELDS = {
+    book = { id=true, title=true, author=true, publisher=true,
+        year=true, pages=true, genre=true, language=true,
+        format=true, kind=true, series=true, seriesOrder=true,
+        shelf=true, notes=true, coverUrl=true, updatedAt=true,
+        createdAt=true, readings=true, checkins=true,
+        autoRegistered=true, pagesSource=true, cover=true,
+        coverData=true, coverSource=true, needsCover=true },
+    reading = { id=true, bookId=true, status=true, isReread=true,
+        start=true, ["end"]=true, startYear=true, startMonth=true,
+        startDay=true, endYear=true, endMonth=true, endDay=true,
+        seal=true, review=true, reviewAlt=true, emotions=true,
+        progressPage=true, progressPercent=true,
+        progressTotalPages=true, progressUpdatedAt=true,
+        updatedAt=true, createdAt=true },
+    checkin = { id=true, bookId=true, readingId=true, date=true,
+        page=true, percent=true, comment=true, note=true,
+        emotions=true, createdAt=true, updatedAt=true },
+    emotion = { id=true, name=true, group=true, groupName=true,
+        isCustom=true, updatedAt=true, createdAt=true },
+}
+
+local function fill_unknown_fields(winner, loser, kind)
+    local known = KNOWN_FIELDS[kind] or {}
+    for k, v in pairs(loser) do
+        if not known[k] and winner[k] == nil then
+            winner[k] = deep_copy(v)
+        end
+    end
+end
+
+local function merge_reading(local_r, remote_r, book, ctx)
+    local winner, loser = pick_winner(local_r, remote_r)
+    local result = winner
+    result.id = local_r.id -- representação local do id (fileMap etc.)
+    fill_unknown_fields(result, loser, "reading")
+    fill_empty(result, loser, "bookId")
+    -- Resenha: o Kindle não tem editor de resenha, então resenha
+    -- vazia nunca é exclusão intencional — preenche com a do outro
+    -- lado em vez de apagar (é o "um não apaga o outro" do Gus).
+    fill_empty(result, loser, "review")
+    fill_empty(result, loser, "emotions")
+    fill_empty(result, loser, "start")
+    fill_empty(result, loser, "end")
+    -- Progresso: lendo nos dois lados, vale o maior (spec).
+    if local_r.status == "lendo" and remote_r.status == "lendo" then
+        local lp = as_number(local_r.progressPage)
+        local rp = as_number(remote_r.progressPage)
+        if lp and rp and lp ~= rp then
+            local further = lp > rp and local_r or remote_r
+            result.progressPage = math.max(lp, rp)
+            if as_number(further.progressTotalPages) then
+                result.progressTotalPages = further.progressTotalPages
+            end
+        elseif lp or rp then
+            result.progressPage = lp or rp
+        end
+        local lpc = as_number(local_r.progressPercent)
+        local rpc = as_number(remote_r.progressPercent)
+        if lpc and rpc then
+            result.progressPercent = math.max(lpc, rpc)
+        elseif lpc or rpc then
+            result.progressPercent = lpc or rpc
+        end
+    end
+    -- Resenha divergente dos dois lados desde o último sync:
+    -- vence a mais recente, a outra fica em reviewAlt + conflicts.
+    local lr = type(local_r.review) == "string" and local_r.review or ""
+    local rr = type(remote_r.review) == "string" and remote_r.review or ""
+    if lr ~= "" and rr ~= "" and lr ~= rr
+       and item_stamp(local_r) > ctx.last_sync_at
+       and item_stamp(remote_r) > ctx.last_sync_at
+       and result.reviewAlt ~= loser.review then
+        result.reviewAlt = loser.review
+        local conflict = {
+            kind = "reading",
+            id = result.id,
+            bookId = book and book.id or result.bookId,
+            title = book and book.title or "",
+            keptAt = item_stamp(winner),
+            otherReview = loser.review,
+            at = ctx.now,
+        }
+        local duplicate = false
+        for _, existing in ipairs(ctx.conflicts) do
+            if existing.kind == "reading"
+               and tostring(existing.id) == tostring(conflict.id)
+               and existing.otherReview == conflict.otherReview
+               and existing.keptAt == conflict.keptAt then
+                duplicate = true
+                break
+            end
+        end
+        if not duplicate then
+            ctx.conflicts[#ctx.conflicts + 1] = conflict
+            ctx.new_conflicts[#ctx.new_conflicts + 1] = conflict
+        end
+    end
+    -- reviewAlt antigo do perdedor não se perde; reviewAlt igual à
+    -- resenha atual é resíduo e sai.
+    if is_empty_value(result.reviewAlt)
+       and not is_empty_value(loser.reviewAlt)
+       and loser.reviewAlt ~= result.review then
+        result.reviewAlt = loser.reviewAlt
+    end
+    if result.reviewAlt ~= nil and result.reviewAlt == result.review then
+        result.reviewAlt = nil
+    end
+    return result
+end
+
+local function merge_checkin(local_c, remote_c)
+    local winner, loser = pick_winner(local_c, remote_c)
+    local result = winner
+    result.id = local_c.id
+    fill_unknown_fields(result, loser, "checkin")
+    fill_empty(result, loser, "bookId")
+    fill_empty(result, loser, "readingId")
+    -- comment (KoSummy) e note (spec) são o mesmo campo: normaliza
+    -- pra exibição sem apagar o campo que veio do outro lado.
+    if is_empty_value(result.comment) then
+        if not is_empty_value(result.note) then
+            result.comment = result.note
+        elseif not is_empty_value(loser.comment) then
+            result.comment = loser.comment
+        elseif not is_empty_value(loser.note) then
+            result.comment = loser.note
+        end
+    end
+    fill_empty(result, loser, "emotions")
+    return result
+end
+
+-- União por id (string) preservando a ordem local e acrescentando
+-- os só-remotos no fim. merge_fn(local, remote) ou nil p/ vencedor
+-- simples. Itens já vêm como cópias.
+local function merge_by_id(local_list, remote_list, merge_fn)
+    local result = {}
+    local remote_by_id = {}
+    for _, item in ipairs(remote_list or {}) do
+        if type(item) == "table" and item.id ~= nil then
+            remote_by_id[tostring(item.id)] = item
+        end
+    end
+    local seen = {}
+    for _, item in ipairs(local_list or {}) do
+        if type(item) == "table" and item.id ~= nil then
+            local key = tostring(item.id)
+            seen[key] = true
+            local remote_item = remote_by_id[key]
+            if remote_item then
+                if merge_fn then
+                    result[#result + 1] = merge_fn(item, remote_item)
+                else
+                    local winner = pick_winner(item, remote_item)
+                    winner.id = item.id
+                    result[#result + 1] = winner
+                end
+            else
+                result[#result + 1] = item
+            end
+        elseif type(item) == "table" then
+            result[#result + 1] = item
+        end
+    end
+    for _, item in ipairs(remote_list or {}) do
+        if type(item) == "table" and item.id ~= nil
+           and not seen[tostring(item.id)] then
+            result[#result + 1] = item
+        elseif type(item) == "table" and item.id == nil then
+            result[#result + 1] = item
+        end
+    end
+    return result
+end
+
+local function strip_local_cover_fields(book)
+    book.cover = nil
+    book.coverData = nil
+    book.coverSource = nil
+    book.needsCover = nil
+    return book
+end
+
+local function merge_book(local_b, remote_b, ctx)
+    local local_readings = local_b.readings or {}
+    local remote_readings = remote_b.readings or {}
+    local local_checkins = local_b.checkins or {}
+    local remote_checkins = remote_b.checkins or {}
+    local_b.readings, local_b.checkins = nil, nil
+    remote_b.readings, remote_b.checkins = nil, nil
+    strip_local_cover_fields(local_b)
+    strip_local_cover_fields(remote_b)
+    local winner, loser = pick_winner(local_b, remote_b)
+    local result = winner
+    result.id = local_b.id
+    fill_unknown_fields(result, loser, "book")
+    fill_empty(result, loser, "coverUrl")
+    result.readings = merge_by_id(local_readings, remote_readings,
+        function(l, r) return merge_reading(l, r, result, ctx) end)
+    result.checkins = merge_by_id(local_checkins, remote_checkins,
+        merge_checkin)
+    -- Check-in só de um lado também normaliza note -> comment.
+    for _, checkin in ipairs(result.checkins) do
+        if is_empty_value(checkin.comment)
+           and not is_empty_value(checkin.note) then
+            checkin.comment = checkin.note
+        end
+    end
+    return result
+end
+
+local function merge_tombstones(local_list, remote_list)
+    local result, by_key = {}, {}
+    local function add(tomb)
+        if type(tomb) ~= "table" or tomb.kind == nil
+           or tomb.id == nil then
+            return
+        end
+        local key = tostring(tomb.kind) .. "|" .. tostring(tomb.id)
+        local existing = by_key[key]
+        if not existing then
+            by_key[key] = tomb
+            result[#result + 1] = tomb
+        elseif tostring(tomb.deletedAt or "")
+               > tostring(existing.deletedAt or "") then
+            for i, item in ipairs(result) do
+                if item == existing then result[i] = tomb break end
+            end
+            by_key[key] = tomb
+        end
+    end
+    for _, tomb in ipairs(local_list or {}) do add(tomb) end
+    for _, tomb in ipairs(remote_list or {}) do add(tomb) end
+    return result
+end
+
+local function merge_conflicts(local_list, remote_list)
+    local result, seen = {}, {}
+    local function add(conflict)
+        if type(conflict) ~= "table" then return end
+        local key = canonical_encode(conflict)
+        if not seen[key] then
+            seen[key] = true
+            result[#result + 1] = conflict
+        end
+    end
+    for _, conflict in ipairs(local_list or {}) do add(conflict) end
+    for _, conflict in ipairs(remote_list or {}) do add(conflict) end
+    return result
+end
+
+local function manual_day_key(day)
+    if type(day) == "table" then
+        local value = day.date or day.day or day.value
+        if value ~= nil then return "d|" .. tostring(value) end
+        return "j|" .. canonical_encode(day)
+    end
+    return "d|" .. tostring(day)
+end
+
+local function merge_manual_days(local_list, remote_list)
+    local result, by_key = {}, {}
+    local function add(day)
+        local key = manual_day_key(day)
+        local existing = by_key[key]
+        if not existing then
+            by_key[key] = day
+            result[#result + 1] = day
+        elseif type(day) == "table" and type(existing) == "table"
+               and item_stamp(day) > item_stamp(existing) then
+            for i, item in ipairs(result) do
+                if item == existing then result[i] = day break end
+            end
+            by_key[key] = day
+        end
+    end
+    for _, day in ipairs(local_list or {}) do add(day) end
+    for _, day in ipairs(remote_list or {}) do add(day) end
+    return result
+end
+
+-- Aplica tombstones ao estado mesclado. Item com updatedAt maior
+-- que o deletedAt volta (spec). Livro/leitura com filho editado
+-- DEPOIS da exclusão também volta, com updatedAt promovido ao do
+-- filho — assim o outro lado, mesmo aplicando a regra literal,
+-- enxerga item mais novo que o tombstone e converge em vez de
+-- ficar apagando e ressuscitando a cada sync.
+local function apply_tombstones(state)
+    local book_tombs, reading_tombs, checkin_tombs = {}, {}, {}
+    for _, tomb in ipairs(state.tombstones or {}) do
+        local deleted = tostring(tomb.deletedAt or "")
+        local map = tomb.kind == "book" and book_tombs
+            or tomb.kind == "reading" and reading_tombs
+            or tomb.kind == "checkin" and checkin_tombs or nil
+        if map then
+            local key = tostring(tomb.id)
+            if not map[key] or deleted > map[key] then
+                map[key] = deleted
+            end
+        end
+    end
+    local books = {}
+    for _, book in ipairs(state.books or {}) do
+        local deleted = book_tombs[tostring(book.id)]
+        local keep = true
+        if deleted and deleted >= item_stamp(book) then
+            local child_newest = nil
+            for _, reading in ipairs(book.readings or {}) do
+                local s = item_stamp(reading)
+                if s > deleted and (not child_newest or s > child_newest) then
+                    child_newest = s
+                end
+            end
+            for _, checkin in ipairs(book.checkins or {}) do
+                local s = item_stamp(checkin)
+                if s > deleted and (not child_newest or s > child_newest) then
+                    child_newest = s
+                end
+            end
+            if child_newest then
+                book.updatedAt = child_newest
+            else
+                keep = false
+            end
+        end
+        if keep then
+            local checkins = {}
+            for _, checkin in ipairs(book.checkins or {}) do
+                local cdel = checkin_tombs[tostring(checkin.id)]
+                if not (cdel and cdel >= item_stamp(checkin)) then
+                    checkins[#checkins + 1] = checkin
+                end
+            end
+            book.checkins = checkins
+            local readings = {}
+            for _, reading in ipairs(book.readings or {}) do
+                local rdel = reading_tombs[tostring(reading.id)]
+                local keep_reading = true
+                if rdel and rdel >= item_stamp(reading) then
+                    local child_newest = nil
+                    for _, checkin in ipairs(checkins) do
+                        if tostring(checkin.readingId)
+                           == tostring(reading.id) then
+                            local s = item_stamp(checkin)
+                            if s > rdel and (not child_newest
+                                             or s > child_newest) then
+                                child_newest = s
+                            end
+                        end
+                    end
+                    if child_newest then
+                        reading.updatedAt = child_newest
+                    else
+                        keep_reading = false
+                    end
+                end
+                if keep_reading then
+                    readings[#readings + 1] = reading
+                end
+            end
+            book.readings = readings
+            books[#books + 1] = book
+        end
+    end
+    state.books = books
+    return state
+end
+
+-- Mescla pura: não muta as entradas. opts: lastSyncAt, now.
+-- Devolve estado mesclado + relatório { new_conflicts }.
+local function merge_sync(local_state, remote_state, opts)
+    opts = opts or {}
+    local local_copy = deep_copy(local_state or {})
+    local remote_copy = deep_copy(remote_state or {})
+    local ctx = {
+        last_sync_at = type(opts.lastSyncAt) == "string"
+            and opts.lastSyncAt or "1970",
+        now = opts.now or now_iso(),
+        conflicts = merge_conflicts(local_copy.conflicts,
+                                    remote_copy.conflicts),
+        new_conflicts = {},
+    }
+    -- Livros só-remotos também perdem capa local/base64 se o outro
+    -- lado mandar por engano; coverUrl fica.
+    for _, book in ipairs(local_copy.books or {}) do
+        if type(book) == "table" then strip_local_cover_fields(book) end
+    end
+    for _, book in ipairs(remote_copy.books or {}) do
+        if type(book) == "table" then strip_local_cover_fields(book) end
+    end
+    local merged = {
+        books = merge_by_id(local_copy.books, remote_copy.books,
+            function(l, r) return merge_book(l, r, ctx) end),
+        emotions = merge_by_id(local_copy.emotions,
+            remote_copy.emotions, function(l, r)
+                local winner, loser = pick_winner(l, r)
+                winner.id = l.id
+                fill_unknown_fields(winner, loser, "emotion")
+                fill_empty(winner, loser, "group")
+                fill_empty(winner, loser, "name")
+                return winner
+            end),
+        manualDays = merge_manual_days(local_copy.manualDays,
+                                       remote_copy.manualDays),
+        tombstones = merge_tombstones(local_copy.tombstones,
+                                      remote_copy.tombstones),
+        conflicts = ctx.conflicts,
+    }
+    apply_tombstones(merged)
+    return merged, { new_conflicts = ctx.new_conflicts }
+end
+
+-- Estado local no formato sync (sem capa local, sem token, sem
+-- comentários/changes/fileMap — isso é só do Kindle).
+local function build_sync_state(data)
+    local books = deep_copy(data.books or {})
+    for _, book in ipairs(books) do
+        if type(book) == "table" then strip_local_cover_fields(book) end
+    end
+    return {
+        books = books,
+        emotions = deep_copy(data.emotions or {}),
+        manualDays = deep_copy(data.manualDays or {}),
+        tombstones = deep_copy(data.tombstones or {}),
+        conflicts = deep_copy(data.conflicts or {}),
+    }
+end
+
+-- Aplica o estado mesclado aos dados locais preservando o que é
+-- só do Kindle: capas locais (capas/<id>.jpg continuam), token,
+-- comentários, changes, fileMap, settings. Livro novo vindo do
+-- sync sem capa local fica com placeholder + needsCover, e o
+-- coverUrl dele fica guardado.
+function EspacoLeituras:apply_merged_state(merged)
+    local local_cover = {}
+    for _, book in ipairs(self.data.books or {}) do
+        local_cover[tostring(book.id)] = {
+            cover = book.cover,
+            coverSource = book.coverSource,
+            needsCover = book.needsCover,
+        }
+    end
+    for _, book in ipairs(merged.books or {}) do
+        local info = local_cover[tostring(book.id)]
+        if info and info.cover and not info.needsCover then
+            book.cover = info.cover
+            book.coverSource = info.coverSource
+            book.needsCover = nil
+        else
+            if info and info.cover then
+                book.cover = info.cover
+                book.coverSource = info.coverSource
+            end
+            local path = find_cover_file(book)
+            if path then
+                local ext = path:match("%.(%w+)$") or "jpg"
+                book.cover = "capas/" .. tostring(book.id) .. "." .. ext
+                book.needsCover = nil
+            else
+                book.needsCover = true
+            end
+        end
+        if type(book.readings) ~= "table" then book.readings = {} end
+        if type(book.checkins) ~= "table" then book.checkins = {} end
+    end
+    self.data.books = merged.books or {}
+    self.data.emotions = merged.emotions or {}
+    self.data.manualDays = merged.manualDays or {}
+    self.data.tombstones = merged.tombstones or {}
+    self.data.conflicts = merged.conflicts or {}
+end
+
+---------------------------------------------------------------------------
+-- Token depositado via Kodrop
+---------------------------------------------------------------------------
+
+local function token_search_dirs()
+    if type(KoSummy._token_search_dirs) == "table" then
+        return KoSummy._token_search_dirs
+    end
+    local dirs, seen = {}, {}
+    local function add(dir)
+        if dir and not seen[dir] then
+            seen[dir] = true
+            dirs[#dirs + 1] = dir
+        end
+    end
+    add("/mnt/us/documents")
+    add("/mnt/us/documents/kodrop")
+    add("/mnt/us/kodrop")
+    add("/mnt/us")
+    add(effective_plugin_dir())
+    for _, dir in ipairs(update_search_dirs()) do add(dir) end
+    return dirs
+end
+
+-- Procura kosummy-sync-token.txt depositado; achando, guarda nos
+-- dados locais (fora da exportação/sync) e apaga o depósito.
+-- Devolve true se consumiu um token novo.
+function EspacoLeituras:consume_token_deposit()
+    self:load_data()
+    for _, dir in ipairs(token_search_dirs()) do
+        local path = dir .. "/kosummy-sync-token.txt"
+        local content = read_file(path)
+        if content then
+            local token = content:match("(%S+)")
+            if token and #token >= 10 then
+                self.data.syncToken = token
+                if self:save_data() then
+                    if not os.remove(path) then
+                        os.rename(path, path .. ".guardado")
+                    end
+                    return true
+                end
+                -- Não salvou: mantém o depósito pra tentar de novo.
+                self.data.syncToken = nil
+                return false
+            end
+            -- Arquivo vazio/ilegível: não apaga, não guarda nada,
+            -- mas continua procurando nos outros lugares.
+        end
+    end
+    return false
+end
+
+---------------------------------------------------------------------------
+-- Rede + fluxo de sincronização
+---------------------------------------------------------------------------
+
+-- Requisição HTTPS genérica. Devolve código, corpo ou nil + erro.
+-- Mockável nos testes via KoSummy._sync_http(method,url,headers,body).
+local function sync_http_request(method, url, headers, body)
+    if KoSummy._sync_http then
+        return KoSummy._sync_http(method, url, headers, body)
+    end
+    local ok, https = pcall(require, "ssl.https")
+    if not ok or not https then
+        return nil, "este KOReader não conseguiu abrir conexão segura (https)"
+    end
+    local ok_ltn, ltn12 = pcall(require, "ltn12")
+    if not ok_ltn or not ltn12 then
+        return nil, "biblioteca de rede indisponível neste KOReader"
+    end
+    https.TIMEOUT = 60
+    local chunks = {}
+    local ok_req, result, code = pcall(https.request, {
+        url = url,
+        method = method,
+        headers = headers,
+        source = body and ltn12.source.string(body) or nil,
+        sink = ltn12.sink.table(chunks),
+        redirect = false,
+    })
+    if not ok_req then
+        return nil, "falha de rede: " .. tostring(result)
+    end
+    if result == nil then
+        return nil, "sem resposta da rede — o Wi-Fi tá ligado? ("
+            .. tostring(code) .. ")"
+    end
+    return tonumber(code) or 0, table.concat(chunks)
+end
+
+local function sync_headers(token, body)
+    local headers = {
+        ["Authorization"] = "Bearer " .. token,
+        ["Accept"] = "application/vnd.github+json",
+        ["User-Agent"] = "KoSummy (Kindle; KOReader)",
+        ["X-GitHub-Api-Version"] = "2022-11-28",
+    }
+    if body then
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = tostring(#body)
+    end
+    return headers
+end
+
+local function github_error_message(code, body)
+    local detail = nil
+    if type(body) == "string" and body ~= "" then
+        local decoded = json and json.decode(body) or nil
+        if type(decoded) == "table"
+           and type(decoded.message) == "string" then
+            detail = decoded.message
+        end
+    end
+    if code == 401 or code == 403 then
+        return "o GitHub recusou o token (código " .. code .. "). "
+            .. "Ele pode ter vencido ou estar sem permissão de "
+            .. "leitura/escrita no repositório de dados. Deposita "
+            .. "um token novo pelo Kodrop que eu troco o guardado."
+    end
+    if code == 404 then
+        return "o GitHub não achou o repositório de dados (404). "
+            .. "Confere se o token é só pro repositório "
+            .. "constela-dados, com Contents: leitura e escrita."
+    end
+    local msg = "o GitHub respondeu com código " .. tostring(code)
+    if detail then msg = msg .. " (" .. detail .. ")" end
+    return msg .. ". Tenta de novo daqui a pouco."
+end
+
+local function sync_comparable(state)
+    return {
+        books = state.books or {},
+        emotions = state.emotions or {},
+        manualDays = state.manualDays or {},
+        tombstones = state.tombstones or {},
+        conflicts = state.conflicts or {},
+    }
+end
+
+-- Núcleo bloqueante do sync (GET → mescla → PUT, retry 409/422).
+-- Devolve true + relatório ou false + mensagem amigável.
+function EspacoLeituras:do_sync()
+    local token = self.data.syncToken
+    local local_state = build_sync_state(self.data)
+    local local_ids = {}
+    for _, book in ipairs(local_state.books) do
+        local_ids[tostring(book.id)] = true
+    end
+    local last_error = nil
+    for _ = 1, 3 do
+        local code, body = sync_http_request(
+            "GET", SYNC_URL, sync_headers(token), nil)
+        if not code then
+            return false, tostring(body)
+        end
+        local remote_state, sha = nil, nil
+        if code == 404 then
+            remote_state = { books = {}, emotions = {},
+                             manualDays = {}, tombstones = {},
+                             conflicts = {} }
+        elseif code == 200 then
+            local envelope = json and json.decode(body or "") or nil
+            if type(envelope) ~= "table"
+               or type(envelope.content) ~= "string" then
+                return false, "a resposta do GitHub veio ilegível. "
+                    .. "Nada foi alterado, tenta de novo daqui a pouco."
+            end
+            sha = envelope.sha
+            local raw = nil
+            if envelope.content ~= "" then
+                raw = b64_decode(envelope.content)
+            elseif type(envelope.download_url) == "string" then
+                -- Arquivo grande (>1 MB): a Contents API não manda
+                -- o conteúdo inline, só o endereço pra baixar.
+                local dl_code, dl_body = sync_http_request(
+                    "GET", envelope.download_url,
+                    sync_headers(token), nil)
+                if dl_code == 200 then raw = dl_body end
+            end
+            local decoded = raw and json and json.decode(raw) or nil
+            if type(decoded) ~= "table"
+               or type(decoded.books) ~= "table" then
+                return false, "o arquivo de sincronização no GitHub "
+                    .. "veio ilegível. Nada foi alterado — avisa a "
+                    .. "Summy antes de tentar de novo, divo."
+            end
+            remote_state = sync_comparable(decoded)
+        else
+            return false, github_error_message(code, body)
+        end
+        local synced_at = now_iso()
+        local merged, report = merge_sync(local_state, remote_state, {
+            lastSyncAt = self.data.lastSyncAt,
+            now = synced_at,
+        })
+        local unchanged = code == 200
+            and canonical_encode(sync_comparable(merged))
+                == canonical_encode(remote_state)
+        local put_ok = unchanged
+        if not unchanged then
+            local payload = {
+                schemaVersion = 1,
+                app = "constela-sync",
+                syncedAt = synced_at,
+                deviceId = "kosummy",
+                owner = "Gus",
+                books = merged.books,
+                emotions = merged.emotions,
+                manualDays = merged.manualDays,
+                tombstones = merged.tombstones,
+                conflicts = merged.conflicts,
+            }
+            local put_body = canonical_encode({
+                message = "KoSummy sync " .. synced_at,
+                content = b64_encode(canonical_encode(payload)),
+                sha = sha,
+            })
+            local put_code, put_resp = sync_http_request(
+                "PUT", SYNC_URL, sync_headers(token, put_body), put_body)
+            if not put_code then
+                return false, tostring(put_resp)
+            elseif put_code == 200 or put_code == 201 then
+                put_ok = true
+            elseif put_code == 409 or put_code == 422 then
+                -- Sha velho: alguém sincronizou no meio. Relê,
+                -- remescla e tenta de novo (até 3x no total).
+                last_error = "o arquivo mudou no meio da "
+                    .. "sincronização e não consegui remesclar a tempo"
+            else
+                return false, github_error_message(put_code, put_resp)
+            end
+        end
+        if put_ok then
+            local arrived = 0
+            for _, book in ipairs(merged.books) do
+                if not local_ids[tostring(book.id)] then
+                    arrived = arrived + 1
+                end
+            end
+            self:apply_merged_state(merged)
+            self.data.lastSyncAt = synced_at
+            -- O que estava pendente de exportar já foi sincronizado.
+            self.data.changes = {
+                checkins = {}, readingUpdates = {}, newBooks = {},
+                bookUpdates = {}, bookDeletions = {}, progress = {},
+            }
+            if not self:save_data() then
+                return false, "sincronizei com o GitHub, mas não "
+                    .. "consegui salvar os dados no Kindle. "
+                    .. "Sincroniza de novo pra conferir."
+            end
+            return true, {
+                books = #merged.books,
+                arrived = arrived,
+                created = code == 404,
+                unchanged = unchanged,
+                new_conflicts = report.new_conflicts,
+            }
+        end
+    end
+    return false, tostring(last_error or "não consegui sincronizar")
+        .. ". Tenta de novo daqui a pouco."
+end
+
+local function sync_conflict_text(conflicts)
+    local titles = {}
+    for i, conflict in ipairs(conflicts) do
+        if i > 5 then break end
+        titles[#titles + 1] = "“" .. as_text(conflict.title) .. "”"
+    end
+    local text = "Sincronizei, mas " .. #conflicts
+        .. " resenha(s) tinha(m) sido editada(s) dos dois lados: "
+        .. table.concat(titles, ", ")
+        .. ( #conflicts > 5 and " e mais" or "")
+        .. ".\n\nFicou a versão mais recente e guardei a outra "
+        .. "junto do livro (reviewAlt), sem apagar nada. "
+        .. "Confere no Constela quando puder, divo."
+    return text
+end
+
+-- manual=true: botão Sincronizar (explica token, pode ligar o
+-- Wi-Fi, sempre responde). manual=false: abertura do KoSummy
+-- (silencioso, só com Wi-Fi já ligado e token presente; só fala
+-- se houver conflito de resenha).
+function EspacoLeituras:sync_now(manual)
+    self:load_data()
+    pcall(function() self:consume_token_deposit() end)
+    if self._syncing then return false end
+    if type(self.data.syncToken) ~= "string"
+       or self.data.syncToken == "" then
+        if manual then
+            show_text("Sincronizar com o Constela",
+                "Pra sincronizar, preciso do token do GitHub, divo.\n\n"
+                .. "1. Cria um arquivo chamado "
+                .. "kosummy-sync-token.txt com o token dentro "
+                .. "(só o token, numa linha só).\n"
+                .. "2. Manda esse arquivo pelo Kodrop (ele cai em "
+                .. "documents/).\n"
+                .. "3. Abre o KoSummy ou toca em Sincronizar de novo.\n\n"
+                .. "Eu guardo o token aqui no Kindle, apago o "
+                .. "arquivo depositado e nunca mostro o token. Ele "
+                .. "não entra na exportação nem no backup.\n\n"
+                .. "O token é o fine-grained do repositório privado "
+                .. "constela-dados, com Contents: leitura e escrita.")
+        end
+        return false
+    end
+    local function attempt()
+        if self._syncing then return false end
+        self._syncing = true
+        self._last_sync_attempt = os.time()
+        local ok, success, result = pcall(function()
+            return self:do_sync()
+        end)
+        self._syncing = false
+        if not ok then
+            success, result = false, tostring(success)
+        end
+        if success then
+            if manual and self._home_open then
+                pcall(function() self:refresh_home() end)
+            end
+            local conflicts = result.new_conflicts or {}
+            if #conflicts > 0 then
+                show_text("Sincronização com conflitos",
+                          sync_conflict_text(conflicts))
+            elseif manual then
+                local text = "Sincronizado, divo ✦\n\n"
+                    .. result.books .. " livro(s) na biblioteca"
+                if result.arrived and result.arrived > 0 then
+                    text = text .. " · " .. result.arrived
+                        .. " novo(s) chegou(aram) do Constela"
+                end
+                if result.created then
+                    text = text .. ".\n\nCriei o arquivo de "
+                        .. "sincronização no GitHub agora."
+                elseif result.unchanged then
+                    text = text .. ".\n\nJá tava tudo igual dos "
+                        .. "dois lados, nada precisou mudar."
+                else
+                    text = text .. ".\n\nKindle e Constela "
+                        .. "conversando sem um apagar o outro."
+                end
+                show_info(text, 6)
+            end
+            return true
+        end
+        if manual then
+            show_info("Não consegui sincronizar agora: "
+                .. tostring(result), 10)
+        end
+        return false
+    end
+    local function scheduled_attempt()
+        if manual then
+            show_info("Sincronizando com o Constela… "
+                .. "pode levar alguns segundos, divo.")
+        end
+        if UIManager.scheduleIn then
+            UIManager:scheduleIn(0.3, guarded(attempt))
+            return true
+        end
+        return attempt()
+    end
+    if wifi_connected() then return scheduled_attempt() end
+    if not manual then return false end
+    local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
+    if ok_nm and NetworkMgr and NetworkMgr.turnOnWifiAndWaitForConnection
+       and KoSummy._wifi_connected == nil then
+        show_info("Ligando o Wi-Fi pra sincronizar…")
+        local ok_call = pcall(function()
+            NetworkMgr:turnOnWifiAndWaitForConnection(function()
+                scheduled_attempt()
+            end)
+        end)
+        if ok_call then return true end
+    end
+    show_info("Sem Wi-Fi não consigo sincronizar, divo.\n\n"
+        .. "Liga o Wi-Fi do Kindle e toca em Sincronizar de novo.")
+    return false
+end
+
+-- Tentativa silenciosa ao abrir o KoSummy: token presente, Wi-Fi
+-- já ligado, no máximo uma tentativa a cada 15 minutos por sessão
+-- (sincronizar bloqueia a tela por alguns segundos no Kindle).
+function EspacoLeituras:maybe_auto_sync()
+    self:load_data()
+    local consumed = false
+    pcall(function() consumed = self:consume_token_deposit() end)
+    if consumed then
+        show_info("Token de sincronização guardado, divo ✦\n"
+            .. "Apaguei o arquivo depositado.", 5)
+    end
+    if type(self.data.syncToken) ~= "string"
+       or self.data.syncToken == "" then
+        return false
+    end
+    if not wifi_connected() then return false end
+    local now = os.time()
+    if self._last_sync_attempt
+       and now - self._last_sync_attempt < 900 then
+        return false
+    end
+    return self:sync_now(false)
+end
+
+
+---------------------------------------------------------------------------
 -- Check-in
 ---------------------------------------------------------------------------
 
@@ -1470,7 +2696,7 @@ function EspacoLeituras:match_open_book(info)
     if not info then return nil end
     if info.file and self.data.fileMap[info.file] then
         for _, book in ipairs(self.data.books) do
-            if book.id == self.data.fileMap[info.file] then return book end
+            if tostring(book.id) == tostring(self.data.fileMap[info.file]) then return book end
         end
     end
     if not info.title then return nil end
@@ -1534,7 +2760,7 @@ function EspacoLeituras:match_auto_book(info)
     if not info then return nil end
     if info.file and self.data.fileMap[info.file] then
         for _, book in ipairs(self.data.books) do
-            if book.id == self.data.fileMap[info.file] then return book end
+            if tostring(book.id) == tostring(self.data.fileMap[info.file]) then return book end
         end
     end
     if not info.title then return nil end
@@ -1635,6 +2861,7 @@ function EspacoLeituras:record_auto_progress(book, reading, page, percent,
         reading.progressTotalPages = as_number(total_pages)
     end
     reading.progressUpdatedAt = now_iso()
+    reading.updatedAt = reading.progressUpdatedAt
     local progress = self.data.changes.progress
     local entry = nil
     for _, item in ipairs(progress) do
@@ -1674,10 +2901,14 @@ function EspacoLeituras:sync_koreader_pages(book, info)
     if not (book.autoRegistered or book.pagesSource == "koreader") then
         return false
     end
-    book.pages = as_number(info.total_pages)
-    book.pagesSource = "koreader"
+    if book.pages ~= as_number(info.total_pages)
+       or book.pagesSource ~= "koreader" then
+        book.pages = as_number(info.total_pages)
+        book.pagesSource = "koreader"
+        stamp(book)
+    end
     for _, entry in ipairs(self.data.changes.newBooks or {}) do
-        if entry.localId == book.id then
+        if tostring(entry.localId) == tostring(book.id) then
             entry.pages = book.pages
             entry.pagesSource = "koreader"
         end
@@ -1779,7 +3010,8 @@ function EspacoLeituras:auto_register_open_book()
     local is_new = false
     if not book then
         book = {
-            id = self:next_local_id(),
+            id = self:new_sync_id(),
+            updatedAt = now_iso(),
             title = info.title,
             author = info.authors or "",
             pages = info.total_pages,
@@ -1794,18 +3026,21 @@ function EspacoLeituras:auto_register_open_book()
                 .. "ao abrir no Kindle.",
             autoRegistered = true,
             readings = { {
-                id = self:next_local_id(),
+                id = self:new_sync_id(),
                 status = "lendo",
                 isReread = false,
                 start = today(),
                 emotions = {},
                 review = "",
+                updatedAt = now_iso(),
             } },
             checkins = {},
         }
+        book.readings[1].bookId = book.id
         self.data.books[#self.data.books + 1] = book
         is_new = true
         local has_cover = self:extract_embedded_cover(book)
+        book.needsCover = not has_cover or nil
         local new_books = self.data.changes.newBooks
         new_books[#new_books + 1] = {
             localId = book.id,
@@ -1834,12 +3069,14 @@ function EspacoLeituras:auto_register_open_book()
     local reading = latest_reading(book)
     if not reading then
         reading = {
-            id = self:next_local_id(),
+            id = self:new_sync_id(),
+            bookId = book.id,
             status = "lendo",
             isReread = false,
             start = today(),
             emotions = {},
             review = "",
+            updatedAt = now_iso(),
         }
         book.readings = book.readings or {}
         book.readings[#book.readings + 1] = reading
@@ -1987,16 +3224,25 @@ function EspacoLeituras:save_checkin(book, page, info, emotions, comment)
     local reading = latest_reading(book)
     local percent = self:checkin_percent(book, page, info)
     local checkin = {
-        id = self:next_local_id(),
+        id = self:new_sync_id(),
+        bookId = book.id,
         readingId = reading and reading.id or nil,
         date = today(),
         page = page,
         percent = percent,
         comment = comment,
         emotions = emotions,
+        createdAt = now_iso(),
+        updatedAt = now_iso(),
     }
     book.checkins = book.checkins or {}
     book.checkins[#book.checkins + 1] = checkin
+    -- Check-in também é progresso: a reading acompanha (e carimba).
+    if reading and (as_number(page) or as_number(percent)) then
+        if as_number(page) then reading.progressPage = page end
+        if as_number(percent) then reading.progressPercent = percent end
+        stamp(reading)
+    end
     local changes = self.data.changes.checkins
     changes[#changes + 1] = {
         localId = checkin.id,
@@ -2027,12 +3273,14 @@ function EspacoLeituras:ensure_reading(book)
     local reading = latest_reading(book)
     if not reading then
         reading = {
-            id = self:next_local_id(),
+            id = self:new_sync_id(),
+            bookId = book.id,
             status = "lendo",
             isReread = false,
             start = today(),
             emotions = {},
             review = "",
+            updatedAt = now_iso(),
         }
         book.readings = book.readings or {}
         book.readings[#book.readings + 1] = reading
@@ -2041,6 +3289,7 @@ function EspacoLeituras:ensure_reading(book)
 end
 
 function EspacoLeituras:record_reading_update(book, reading)
+    stamp(reading)
     local updates = self.data.changes.readingUpdates
     updates[#updates + 1] = {
         localId = self:next_local_id(),
@@ -2055,6 +3304,7 @@ function EspacoLeituras:record_reading_update(book, reading)
         emotions = reading.emotions or {},
         progressPage = reading.progressPage,
         progressPercent = reading.progressPercent,
+        updatedAt = reading.updatedAt,
     }
 end
 
@@ -2138,7 +3388,8 @@ function EspacoLeituras:add_book(prefill_title, on_added)
                     end
                     local cover_url = trim(fields[4] or "")
                     local book = {
-                        id = self:next_local_id(),
+                        id = self:new_sync_id(),
+                        updatedAt = now_iso(),
                         title = title,
                         author = trim(fields[2]),
                         pages = tonumber(trim(fields[3])),
@@ -2147,15 +3398,19 @@ function EspacoLeituras:add_book(prefill_title, on_added)
                         kind = "livro",
                         notes = "Adicionado pelo Kindle.",
                         readings = { {
-                            id = self:next_local_id(),
+                            id = self:new_sync_id(),
                             status = "lendo",
                             isReread = false,
                             start = today(),
                             emotions = {},
                             review = "",
+                            updatedAt = now_iso(),
                         } },
                         checkins = {},
                     }
+                    book.readings[1].bookId = book.id
+                    if cover_url ~= "" then book.coverUrl = cover_url end
+                    book.needsCover = cover_url == "" or nil
                     self.data.books[#self.data.books + 1] = book
                     local new_books = self.data.changes.newBooks
                     new_books[#new_books + 1] = {
@@ -2244,6 +3499,9 @@ function EspacoLeituras:export_changes()
         kind = "exportacao-kindle",
         exportedAt = now_iso(),
         pluginVersion = PLUGIN_VERSION,
+        lastSyncAt = self.data.lastSyncAt,
+        tombstones = self.data.tombstones or {},
+        conflicts = self.data.conflicts or {},
         changes = self.data.changes,
         -- Pra Summy caçar capa no espaço e devolver o arquivo solto
         -- (Kodrop) pra pasta capas/: livros sem capa de verdade.
@@ -2539,6 +3797,7 @@ function KoSummy:back()
 end
 
 function KoSummy:close_all()
+    self._home_open = false
     self.screens = self.screens or {}
     while #self.screens > 0 do
         local scr = table.remove(self.screens)
@@ -2695,6 +3954,8 @@ function KoSummy:download_cover(book, url, callback)
         book.cover = "capas/" .. filename
         book.coverSource = "link"
         book.coverUrl = url
+        book.needsCover = nil
+        stamp(book)
         -- registra pra Summy saber na exportação
         local updates = self.data.changes.bookUpdates
         if not updates then
@@ -2712,7 +3973,7 @@ function KoSummy:download_cover(book, url, callback)
         }
         -- se era livro novo aguardando capa, não aguarda mais
         for _, entry in ipairs(self.data.changes.newBooks or {}) do
-            if entry.localId == book.id then
+            if tostring(entry.localId) == tostring(book.id) then
                 entry.needsCover = false
                 entry.cover = book.cover
                 entry.coverUrl = url
@@ -2880,13 +4141,20 @@ end
 function KoSummy:show_home()
     self:load_data()
     -- Depois que a tela inicial abrir, pra o diálogo ficar por cima.
+    self._home_open = true
     pcall(function()
         if UIManager.scheduleIn then
             UIManager:scheduleIn(0.5, guarded(function()
-                self:check_updates()
+                -- Atualização primeiro; sem prompt de atualização,
+                -- tenta sincronizar em silêncio (token + Wi-Fi).
+                if not self:check_updates() then
+                    self:maybe_auto_sync()
+                end
             end))
         else
-            self:check_updates()
+            if not self:check_updates() then
+                self:maybe_auto_sync()
+            end
         end
     end)
     pcall(function() self:check_finish_offers() end)
@@ -3072,14 +4340,15 @@ function KoSummy:show_home()
 
         -- Rodapé
         local foot_h = S(52)
-        local foot_w = math.floor((L.cw - 2 * L.gap) / 3)
+        local foot_w = math.floor((L.cw - 3 * L.gap) / 4)
         local pending = self:pending_changes_count()
         local foot = HorizontalGroup:new{ align = "center" }
         local foot_items = {
             { "Importar", function() self:import_library() end },
             { "Exportar" .. (pending > 0 and (" (" .. pending .. ")") or ""),
               function() self:export_changes() end },
-            { "Sobre · v" .. PLUGIN_VERSION, function() self:show_about() end },
+            { "Sincronizar", function() self:sync_now(true) end },
+            { "Sobre", function() self:show_about() end },
         }
         for i, item in ipairs(foot_items) do
             if i > 1 then foot[#foot + 1] = hspan(L.gap) end
@@ -3123,6 +4392,11 @@ function KoSummy:show_about()
                             .. "entra como lendo sozinho ✦"))
                     self:show_about()
                 end } },
+            { { text = "Sincronizar com o Constela",
+                callback = function()
+                    UIManager:close(dialog)
+                    self:sync_now(true)
+                end } },
             { { text = "Verificar atualização",
                 callback = function()
                     UIManager:close(dialog)
@@ -3146,6 +4420,14 @@ function KoSummy:show_about()
                         .. "• Importar biblioteca lê o biblioteca.json; "
                         .. "Exportar gera o exportacao.json pra Summy "
                         .. "importar suas alterações no espaço.\n"
+                        .. "• Sincronizar conversa com o Constela pelo "
+                        .. "GitHub: mescla os dois lados sem um apagar "
+                        .. "o outro (capas do Kindle ficam aqui, só o "
+                        .. "link da capa viaja). Ao abrir com Wi-Fi ele "
+                        .. "tenta sozinho; o botão Sincronizar força "
+                        .. "na hora. O token vai num arquivo "
+                        .. "kosummy-sync-token.txt mandado pelo Kodrop "
+                        .. "— eu guardo, apago o arquivo e nunca mostro.\n"
                         .. "• Atualizar o plugin não apaga seus dados: eles "
                         .. "vivem fora do código, em kosummy-dados.json.\n"
                         .. "• Para atualizar: com Wi-Fi, ele verifica "
@@ -3216,11 +4498,20 @@ function KoSummy:library_books()
         end)
     elseif sort == "antigos" then
         table.sort(result, function(a, b)
-            return (as_number(a.id) or 0) < (as_number(b.id) or 0)
+            local an, bn = as_number(a.id), as_number(b.id)
+            if an and bn then return an < bn end
+            if an then return true end
+            if bn then return false end
+            return tostring(a.id) < tostring(b.id)
         end)
-    else -- recentes: ordem da estante invertida (últimos primeiro)
+    else -- recentes: ids novos (string, com carimbo) primeiro,
+        -- depois numéricos do maior pro menor
         table.sort(result, function(a, b)
-            return (as_number(a.id) or 0) > (as_number(b.id) or 0)
+            local an, bn = as_number(a.id), as_number(b.id)
+            if an and bn then return an > bn end
+            if an then return false end
+            if bn then return true end
+            return tostring(a.id) > tostring(b.id)
         end)
     end
     return result
@@ -3789,7 +5080,14 @@ function KoSummy:show_book(book)
                 review:gsub("\n+", " "), 15,
                 { width = L.cw - S(32), lines = 2 })
             scr:tap(L.margin, y, L.cw, review_h, function()
-                show_text("Resenha — " .. (book.title or ""), review)
+                local full = review
+                if reading and type(reading.reviewAlt) == "string"
+                   and reading.reviewAlt ~= "" then
+                    full = full .. "\n\n— outra versão guardada "
+                        .. "na sincronização (editada dos dois lados) "
+                        .. "—\n\n" .. reading.reviewAlt
+                end
+                show_text("Resenha — " .. (book.title or ""), full)
             end)
         else
             review_inner[#review_inner + 1] = txt(
@@ -3881,12 +5179,14 @@ end
 function KoSummy:start_reread(book)
     self:load_data()
     local reading = {
-        id = self:next_local_id(),
+        id = self:new_sync_id(),
+        bookId = book.id,
         status = "lendo",
         isReread = true,
         start = today(),
         emotions = {},
         review = "",
+        updatedAt = now_iso(),
     }
     book.readings = book.readings or {}
     book.readings[#book.readings + 1] = reading
@@ -3937,6 +5237,7 @@ function KoSummy:edit_book(book)
                     book.year = tonumber(trim(fields[5]))
                     book.genre = trim(fields[6])
                     book.language = trim(fields[7])
+                    stamp(book)
                     local updates = self.data.changes.bookUpdates
                     if not updates then
                         updates = {}
@@ -3977,15 +5278,22 @@ function KoSummy:delete_book(book)
     UIManager:show(ConfirmBox:new{
         text = "Excluir “" .. (book.title or "") .. "” do Kindle?\n\n"
             .. "Isso apaga o livro da biblioteca local e registra a "
-            .. "exclusão pra exportar. No espaço, só some depois que a "
-            .. "Summy importar a alteração.",
+            .. "exclusão: na próxima sincronização ele some do "
+            .. "Constela também. Se o livro for editado lá depois "
+            .. "da exclusão, ele volta em vez de sumir.",
         ok_text = "Excluir",
         cancel_text = "Cancelar",
         ok_callback = function()
             for i, b in ipairs(self.data.books) do
-                if b.id == book.id then
+                if tostring(b.id) == tostring(book.id) then
                     table.remove(self.data.books, i)
                     break
+                end
+            end
+            self:add_tombstone("book", book.id)
+            for file, mapped in pairs(self.data.fileMap or {}) do
+                if tostring(mapped) == tostring(book.id) then
+                    self.data.fileMap[file] = nil
                 end
             end
             local deletions = self.data.changes.bookDeletions
@@ -4256,7 +5564,9 @@ function KoSummy:pick_emotions(title, on_done, opts)
             }
         end
         table.sort(result, function(a, b)
-            return (a.emotionId or 0) < (b.emotionId or 0)
+            local an, bn = as_number(a.emotionId), as_number(b.emotionId)
+            if an and bn then return an < bn end
+            return tostring(a.emotionId) < tostring(b.emotionId)
         end)
         return result
     end
@@ -4693,6 +6003,16 @@ KoSummy._internals = {
     install_github_update = install_github_update,
     apply_update_contents = apply_update_contents,
     github_update_url = github_update_url,
+    merge_sync = merge_sync,
+    build_sync_state = build_sync_state,
+    canonical_encode = canonical_encode,
+    deep_copy = deep_copy,
+    b64_encode = b64_encode,
+    b64_decode = b64_decode,
+    b64_encode_pure = b64_encode_pure,
+    b64_decode_pure = b64_decode_pure,
+    token_search_dirs = token_search_dirs,
+    sync_url = SYNC_URL,
 }
 
 return KoSummy
