@@ -2,8 +2,11 @@
 KoSummy — a biblioteca pessoal do Gus dentro do KOReader.
 
 Capas, biblioteca em grade, resenhas, constelação de emoções,
-check-ins guiados, estatísticas, registro automático ao ler, sincronização bidirecional com o
-Constela (GitHub, mescla sem um apagar o outro, capas incluídas) e
+check-ins guiados, citações do trecho selecionado, Contexto
+(estilo X-Ray, respondido pela Summy via GitHub), estatísticas,
+registro automático ao ler, sincronização bidirecional com o
+Constela (GitHub, mescla sem um apagar o outro; capa viaja pelo
+link e é baixada aqui) e
 auto-atualização pelo GitHub (com Wi-Fi, ao abrir) ou via
 Kodrop (main.lua + _meta.lua novos depositados em documents/
 são detectados ao abrir)
@@ -45,7 +48,7 @@ local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Screen = Device.screen
 
-local PLUGIN_VERSION = "2.6.1"
+local PLUGIN_VERSION = "2.7.0"
 local SCHEMA_VERSION = 1
 
 ---------------------------------------------------------------------------
@@ -118,6 +121,40 @@ local KoSummy = WidgetContainer:extend{
 }
 -- Nome interno antigo mantido para reaproveitar a camada de dados da v1.
 local EspacoLeituras = KoSummy
+
+---------------------------------------------------------------------------
+-- Rede: NENHUMA operação (update, sync automática/manual, capas,
+-- capa por link) sem conexão confirmada por
+-- NetworkMgr:isConnected(). Sem Wi-Fi — ou sem como confirmar —
+-- é zero tentativa HTTPS: automática pula em silêncio, manual
+-- mostra mensagem amigável. Nada de ligar/esperar Wi-Fi aqui:
+-- esperar o Wi-Fi ligar travava a tela no Kindle do Gus
+-- (v2.6.0/v2.6.1); quem liga o Wi-Fi é ele, nas configurações.
+-- KoSummy._wifi_connected é o override dos testes.
+---------------------------------------------------------------------------
+local function wifi_connected()
+    if KoSummy._wifi_connected ~= nil then
+        return KoSummy._wifi_connected == true
+    end
+    local ok, NetworkMgr = pcall(require, "ui/network/manager")
+    if ok and NetworkMgr and NetworkMgr.isConnected then
+        local ok2, connected = pcall(function()
+            return NetworkMgr:isConnected()
+        end)
+        if ok2 then return connected and true or false end
+    end
+    return false
+end
+
+-- Teto de timeout de qualquer requisição (segundos): rede lenta
+-- não pode segurar a tela por minutos.
+local NET_TIMEOUT_MAX = 10
+local function net_timeout(timeout)
+    local t = tonumber(timeout) or NET_TIMEOUT_MAX
+    if t > NET_TIMEOUT_MAX then t = NET_TIMEOUT_MAX end
+    if t < 1 then t = 1 end
+    return t
+end
 
 -- KoSummy no TOPO da aba Ferramentas (gerenciador e leitor):
 -- sorting_hint sozinho só escolhe a aba; é preciso entrar na lista
@@ -590,9 +627,8 @@ end
 -- bytes do JPEG, hex de 8 chars minúsculo (contrato com o Constela).
 ---------------------------------------------------------------------------
 
-local COVER_SYNC_LIMIT = 5 -- uploads/downloads por sync MANUAL
-local COVER_HASH_BUDGET = 30 -- capas novas hasheadas por sync manual
-local COVER_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
+-- (v2.7.0: capas não viajam mais como arquivo no repo; ver
+-- download_cover_urls. COVER_URL_LIMIT fica junto dela.)
 
 -- FNV-1a 32 bits em Lua 5.1 puro (sem bitwise): o xor é só no byte
 -- baixo e a multiplicação pelo primo é decomposta pra nunca passar
@@ -634,12 +670,6 @@ local function url_encode_component(value)
     end))
 end
 
-local function cover_sync_url(book_id)
-    return "https://api.github.com/repos/megusand/"
-        .. "constela-dados/contents/capas/"
-        .. url_encode_component(book_id) .. ".jpg"
-end
-
 -- coverSync válido ou nil (cópia normalizada: hash minúsculo).
 local function valid_cover_sync(value)
     if type(value) ~= "table" then return nil end
@@ -676,6 +706,9 @@ end
 -- Baixa uma URL seguindo redirecionamentos. Devolve conteúdo ou nil+erro.
 -- Separado pra poder ser simulado nos testes (KoSummy._http_get).
 local function http_get(url, timeout)
+    if not wifi_connected() then
+        return nil, "sem Wi-Fi — liga o Wi-Fi do Kindle e tenta de novo"
+    end
     local current = url
     for _ = 1, 6 do
         local is_https = current:sub(1, 8) == "https://"
@@ -689,7 +722,7 @@ local function http_get(url, timeout)
         if not ok_ltn or not ltn12 then
             return nil, "biblioteca de rede indisponível neste KOReader"
         end
-        http.TIMEOUT = timeout or 20
+        http.TIMEOUT = net_timeout(timeout)
         local chunks = {}
         local ok_req, result, code, headers = pcall(http.request, {
             url = current,
@@ -770,6 +803,12 @@ local function empty_data()
         schemaVersion = SCHEMA_VERSION,
         books = {},
         emotions = {},
+        quotes = {},
+        goal = nil,
+        -- Contexto (Summy): fila local de perguntas ainda não
+        -- confirmadas no repo, todas as conhecidas e as lidas.
+        -- Só do Kindle: nunca entra no biblioteca-sync.json.
+        perguntas = { fila = {}, respostas = {}, lidas = {} },
         comments = {},
         manualDays = {},
         changes = { checkins = {}, readingUpdates = {}, newBooks = {},
@@ -839,6 +878,14 @@ local function sanitize_data(data)
         end
     end
     data.emotions = only_tables(data.emotions)
+    data.quotes = only_tables(data.quotes)
+    if type(data.goal) ~= "table" then data.goal = nil end
+    if type(data.perguntas) ~= "table" then data.perguntas = {} end
+    data.perguntas.fila = only_tables(data.perguntas.fila)
+    data.perguntas.respostas = only_tables(data.perguntas.respostas)
+    if type(data.perguntas.lidas) ~= "table" then
+        data.perguntas.lidas = {}
+    end
     data.comments = only_tables(data.comments)
     data.tombstones = only_tables(data.tombstones)
     data.conflicts = only_tables(data.conflicts)
@@ -891,11 +938,7 @@ end
 function EspacoLeituras:load_data()
     if self.data then return self.data end
     for _, path in ipairs(self:data_candidates()) do
-        if allow_hash == false then
-        state.deferred = true -- hash fica pra próxima sincronização
-        return state
-    end
-    local content = read_file(path)
+        local content = read_file(path)
         if content then
             local decoded = json.decode(content)
             if decoded and type(decoded.books) == "table" then
@@ -996,6 +1039,15 @@ function EspacoLeituras:apply_library(library)
         self.data.books[#self.data.books + 1] = book
     end
     self.data.emotions = library.emotions or {}
+    -- Citações/meta importadas substituem; se o arquivo não
+    -- trouxer, as locais ficam (perguntas do Contexto idem,
+    -- nem são tocadas aqui).
+    if type(library.quotes) == "table" then
+        self.data.quotes = library.quotes
+    end
+    if type(library.goal) == "table" then
+        self.data.goal = library.goal
+    end
     self.data.comments = library.comments or {}
     self.data.manualDays = library.manualDays or {}
     -- Token, lastSyncAt e (se o arquivo importado não trouxer)
@@ -1421,27 +1473,18 @@ local function github_update_url()
     return KoSummy._github_update_url or GITHUB_UPDATE_URL
 end
 
--- true/false se der pra saber; nil se o KOReader não disser.
-local function wifi_connected()
-    if KoSummy._wifi_connected ~= nil then
-        return KoSummy._wifi_connected
-    end
-    local ok, NetworkMgr = pcall(require, "ui/network/manager")
-    if ok and NetworkMgr and NetworkMgr.isConnected then
-        local ok2, connected = pcall(function()
-            return NetworkMgr:isConnected()
-        end)
-        if ok2 then return connected and true or false end
-    end
-    return nil
-end
+-- wifi_connected() é definido cedo (perto do topo): só devolve
+-- true com conexão confirmada; qualquer dúvida = sem rede.
 
 -- Busca e valida o versao.json. Devolve a atualização
 -- { version, main_url, meta_url, notes } ou nil + motivo + tipo
 -- ("atualizado" quando já estamos na versão mais nova).
 local function fetch_github_update()
+    if not wifi_connected() then
+        return nil, "sem Wi-Fi", "sem-wifi"
+    end
     local getter = KoSummy._http_get or http_get
-    local body, err = getter(github_update_url(), 8)
+    local body, err = getter(github_update_url(), 5)
     if not body then
         return nil, err or "sem resposta da rede", "erro"
     end
@@ -1493,13 +1536,16 @@ end
 
 -- Baixa, valida e instala a atualização do GitHub.
 local function install_github_update(update)
+    if not wifi_connected() then
+        return nil, "sem Wi-Fi — liga o Wi-Fi do Kindle e tenta de novo"
+    end
     local getter = KoSummy._http_get or http_get
-    local new_main, err_main = getter(update.main_url)
+    local new_main, err_main = getter(update.main_url, 10)
     if not new_main then
         return nil, "não consegui baixar o main.lua novo ("
             .. tostring(err_main) .. ")"
     end
-    local new_meta, err_meta = getter(update.meta_url)
+    local new_meta, err_meta = getter(update.meta_url, 10)
     if not new_meta then
         return nil, "não consegui baixar o _meta.lua novo ("
             .. tostring(err_meta) .. ")"
@@ -1510,9 +1556,10 @@ local function install_github_update(update)
     return apply_update_contents(new_main, new_meta)
 end
 
--- manual=true: botão "Verificar atualização" no Sobre (pode ligar
--- o Wi-Fi e sempre responde alguma coisa). manual=false: abertura
--- do KoSummy (só com Wi-Fi já ligado, silêncio se der erro).
+-- manual=true: botão "Verificar atualização" no Sobre (sempre
+-- responde alguma coisa, mas NUNCA liga/espera Wi-Fi nem tenta
+-- rede sem conexão confirmada). manual=false: abertura do
+-- KoSummy (só com Wi-Fi já conectado, silêncio total sem ele).
 function KoSummy:check_github_update(manual)
     local function attempt()
         local ok, update, reason, kind = pcall(fetch_github_update)
@@ -1548,18 +1595,6 @@ function KoSummy:check_github_update(manual)
     end
     if wifi_connected() then return attempt() end
     if not manual then return false end
-    -- Manual sem Wi-Fi: tenta ligar do jeito do KOReader.
-    local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
-    if ok_nm and NetworkMgr and NetworkMgr.turnOnWifiAndWaitForConnection
-       and KoSummy._wifi_connected == nil then
-        show_info("Ligando o Wi-Fi pra verificar a atualização…")
-        local ok_call = pcall(function()
-            NetworkMgr:turnOnWifiAndWaitForConnection(function()
-                attempt()
-            end)
-        end)
-        if ok_call then return true end
-    end
     show_info("Sem Wi-Fi não consigo verificar a atualização, "
         .. "divo.\n\nLiga o Wi-Fi do Kindle e tenta de novo.")
     return false
@@ -1580,7 +1615,7 @@ end
 -- resenha divergente preservada em reviewAlt + conflicts. Desde a
 -- v2.6.0 as capas também sincronizam: arquivo separado
 -- capas/<id>.jpg no mesmo repo + book.coverSync {hash, updatedAt}
--- no JSON (ver sync_covers). A capa local nunca é apagada pela
+-- no JSON (histórico). A capa local nunca é apagada pela
 -- mescla; cover/coverData e os campos locais de capa nunca entram
 -- no payload (só coverUrl e coverSync viajam).
 -- Token: arquivo kosummy-sync-token.txt depositado via Kodrop é
@@ -1854,6 +1889,8 @@ local KNOWN_FIELDS = {
         emotions=true, createdAt=true, updatedAt=true },
     emotion = { id=true, name=true, group=true, groupName=true,
         isCustom=true, updatedAt=true, createdAt=true },
+    quote = { id=true, bookId=true, text=true, page=true,
+        createdAt=true, updatedAt=true },
 }
 
 local function fill_unknown_fields(winner, loser, kind)
@@ -2059,6 +2096,32 @@ local function merge_book(local_b, remote_b, ctx)
     return result
 end
 
+local function merge_quote(local_q, remote_q)
+    local winner, loser = pick_winner(local_q, remote_q)
+    winner.id = local_q.id
+    fill_unknown_fields(winner, loser, "quote")
+    fill_empty(winner, loser, "bookId")
+    fill_empty(winner, loser, "text")
+    fill_empty(winner, loser, "page")
+    fill_empty(winner, loser, "createdAt")
+    return winner
+end
+
+-- Meta (spec v3): objeto único, vence updatedAt maior (empate:
+-- JSON canônico maior, determinístico); ausência/null nunca apaga.
+local function merge_goal(local_goal, remote_goal)
+    if type(local_goal) ~= "table" then
+        return type(remote_goal) == "table" and remote_goal or nil
+    end
+    if type(remote_goal) ~= "table" then return local_goal end
+    local ls, rs = item_stamp(local_goal), item_stamp(remote_goal)
+    if ls ~= rs then return ls > rs and local_goal or remote_goal end
+    if canonical_encode(local_goal) >= canonical_encode(remote_goal) then
+        return local_goal
+    end
+    return remote_goal
+end
+
 local function merge_tombstones(local_list, remote_list)
     local result, by_key = {}, {}
     local function add(tomb)
@@ -2136,12 +2199,14 @@ end
 -- enxerga item mais novo que o tombstone e converge em vez de
 -- ficar apagando e ressuscitando a cada sync.
 local function apply_tombstones(state)
-    local book_tombs, reading_tombs, checkin_tombs = {}, {}, {}
+    local book_tombs, reading_tombs, checkin_tombs, quote_tombs =
+        {}, {}, {}, {}
     for _, tomb in ipairs(state.tombstones or {}) do
         local deleted = tostring(tomb.deletedAt or "")
         local map = tomb.kind == "book" and book_tombs
             or tomb.kind == "reading" and reading_tombs
-            or tomb.kind == "checkin" and checkin_tombs or nil
+            or tomb.kind == "checkin" and checkin_tombs
+            or tomb.kind == "quote" and quote_tombs or nil
         if map then
             local key = tostring(tomb.id)
             if not map[key] or deleted > map[key] then
@@ -2213,6 +2278,22 @@ local function apply_tombstones(state)
         end
     end
     state.books = books
+    -- Citações: tombstone kind="quote" apaga (deletedAt >=
+    -- updatedAt; recriada mais nova volta) e citação de livro
+    -- excluído some junto (spec v3).
+    local alive_books = {}
+    for _, book in ipairs(books) do
+        alive_books[tostring(book.id)] = true
+    end
+    local quotes = {}
+    for _, quote in ipairs(state.quotes or {}) do
+        local deleted = quote_tombs[tostring(quote.id)]
+        if alive_books[tostring(quote.bookId)]
+           and not (deleted and deleted >= item_stamp(quote)) then
+            quotes[#quotes + 1] = quote
+        end
+    end
+    state.quotes = quotes
     return state
 end
 
@@ -2250,6 +2331,9 @@ local function merge_sync(local_state, remote_state, opts)
                 fill_empty(winner, loser, "name")
                 return winner
             end),
+        quotes = merge_by_id(local_copy.quotes, remote_copy.quotes,
+                             merge_quote),
+        goal = merge_goal(local_copy.goal, remote_copy.goal),
         manualDays = merge_manual_days(local_copy.manualDays,
                                        remote_copy.manualDays),
         tombstones = merge_tombstones(local_copy.tombstones,
@@ -2270,6 +2354,8 @@ local function build_sync_state(data)
     return {
         books = books,
         emotions = deep_copy(data.emotions or {}),
+        quotes = deep_copy(data.quotes or {}),
+        goal = deep_copy(data.goal),
         manualDays = deep_copy(data.manualDays or {}),
         tombstones = deep_copy(data.tombstones or {}),
         conflicts = deep_copy(data.conflicts or {}),
@@ -2338,6 +2424,10 @@ function EspacoLeituras:apply_merged_state(merged, cover_updates)
     end
     self.data.books = merged.books or {}
     self.data.emotions = merged.emotions or {}
+    self.data.quotes = merged.quotes or {}
+    if type(merged.goal) == "table" then
+        self.data.goal = merged.goal
+    end
     self.data.manualDays = merged.manualDays or {}
     self.data.tombstones = merged.tombstones or {}
     self.data.conflicts = merged.conflicts or {}
@@ -2403,6 +2493,10 @@ end
 -- Requisição HTTPS genérica. Devolve código, corpo ou nil + erro.
 -- Mockável nos testes via KoSummy._sync_http(method,url,headers,body).
 local function sync_http_request(method, url, headers, body, timeout)
+    if not wifi_connected() then
+        return nil, "sem Wi-Fi — liga o Wi-Fi do Kindle e tenta de novo"
+    end
+    timeout = net_timeout(timeout)
     if KoSummy._sync_http then
         return KoSummy._sync_http(method, url, headers, body, timeout)
     end
@@ -2414,7 +2508,7 @@ local function sync_http_request(method, url, headers, body, timeout)
     if not ok_ltn or not ltn12 then
         return nil, "biblioteca de rede indisponível neste KOReader"
     end
-    https.TIMEOUT = timeout or 20
+    https.TIMEOUT = timeout
     local chunks = {}
     local ok_req, result, code = pcall(https.request, {
         url = url,
@@ -2474,299 +2568,81 @@ local function github_error_message(code, body)
 end
 
 ---------------------------------------------------------------------------
--- Fase de capas do sync (v2.6.0), depois da mescla e antes do PUT
--- final do biblioteca-sync.json (coverSync novo viaja no mesmo PUT).
---
--- Por livro: localHash = FNV-1a dos bytes da capa local JPEG
--- (coverLocalHash é cache: com cache presente e arquivo .jpg, não
--- relê os 287 arquivos a cada sync; capa trocada na mão via Kodrop
--- por cima de uma já cacheada só é percebida se baixar por link,
--- extrair de novo ou apagar o cache — limitação conhecida).
--- base = coverBaseHash (última capa em comum com o repo),
--- remote = book.coverSync já mesclado.
---   localHash == remote.hash        -> em dia, base = localHash
---   upload   se localHash e (!remote ou localHash ~= remote.hash)
---            e (localHash ~= base ou !remote)
---            e o remoto não venceu o conflito
---   download se remote e remote.hash ~= base
---            e remote.hash ~= localHash
---            e (sem capa local ou o remoto venceu o conflito)
---   remoto vence o conflito se remote.hash ~= base e
---            remote.updatedAt > (coverLocalUpdatedAt ou
---            book.updatedAt ou "")
--- Só sobe JPEG válido de até 2 MB (PNG/inválida/grande demais é
--- ignorada e contada; sem conversão nem redimensionamento — a capa
--- existente já é ~240x360/360x540). Até 5 uploads + 5 downloads
--- por sincronização manual, lendo primeiro (última reading), depois
--- book.updatedAt mais recente; o resto fica pra próxima. Falha de
--- rede numa capa pula e conta, sem quebrar o sync de dados e sem
--- marcar coverSync/base daquela capa. Download nunca apaga a capa
--- local se falhar ou o arquivo não existir (404 pula).
--- Devolve relatório + updates de campos locais por id (pra
--- apply_merged_state; false limpa o campo).
+-- Capas no sync (v2.7.0, spec v3): NÃO há mais upload/download de
+-- capas/<id>.jpg pelo repositório. A capa viaja pelo LINK
+-- (book.coverUrl no biblioteca-sync.json, escolhido no Buscar
+-- capa ou colado na mão) e aqui só BAIXAMOS a imagem do link
+-- quando o livro ainda não tem capa local — lotes pequenos, só
+-- no sync manual, lendo primeiro. Capa local existente NUNCA é
+-- apagada nem substituída por esta fase; falha num link pula só
+-- ele e não quebra o sync de dados. coverSync antigo continua
+-- preservado na mescla por compatibilidade, sem uso.
 ---------------------------------------------------------------------------
 
-local function cover_file_size(path)
-    local f = io.open(path, "rb")
-    if not f then return nil end
-    local size = f:seek("end")
-    f:close()
-    return size
-end
+local COVER_URL_LIMIT = 5 -- downloads por sync MANUAL
 
--- Estado da capa local de um livro mesclado, usando o info local
--- (cover/campos locais de antes da mescla).
-local function local_cover_state(book, info, allow_hash)
-    local probe = { id = book.id, cover = info and info.cover or nil }
-    local path = find_cover_file(probe)
-    if not path then return { has_cover = false } end
-    local state = { has_cover = true, path = path }
-    local size = cover_file_size(path)
-    if size and size > COVER_UPLOAD_MAX_BYTES then
-        state.unusable = true -- grande demais pra subir
-        return state
-    end
-    local cache = info and valid_cover_hash(info.coverLocalHash)
-    if cache and path:lower():sub(-4) == ".jpg" then
-        state.hash = cache -- bytes lidos só se for subir mesmo
-        return state
-    end
-    local content = read_file(path)
-    if not content then
-        state.unusable = true
-        return state
-    end
-    if #content > COVER_UPLOAD_MAX_BYTES
-       or validate_cover_image(content) ~= "jpg" then
-        -- PNG local não sobe como .jpg (sem conversão simples e
-        -- segura no KOReader); inválida/pequena demais idem.
-        state.unusable = true
-        return state
-    end
-    state.hash = fnv1a_hex(content)
-    state.bytes = content
-    state.cache_update = state.hash
-    return state
-end
-
-local function cover_upload(book, candidate, token, now, updates)
-    local bytes = candidate.bytes or read_file(candidate.path)
-    if not bytes or #bytes > COVER_UPLOAD_MAX_BYTES
-       or validate_cover_image(bytes) ~= "jpg" then
-        return false
-    end
-    -- O cache pode estar velho (arquivo trocado na mão): quem sobe
-    -- é o hash dos bytes reais, não o presumido na decisão.
-    local hash = fnv1a_hex(bytes)
-    local update = updates[tostring(book.id)] or {}
-    updates[tostring(book.id)] = update
-    update.coverLocalHash = hash
-    local remote = valid_cover_sync(book.coverSync)
-    if remote and remote.hash == hash then
-        update.coverBaseHash = hash -- já estava lá, nada a subir
-        return "already"
-    end
-    local url = cover_sync_url(book.id)
-    for attempt = 1, 2 do
-        local code, body = sync_http_request(
-            "GET", url, sync_headers(token), nil, 15)
-        local sha = nil
-        if code == 200 then
-            local envelope = json and json.decode(body or "") or nil
-            if type(envelope) ~= "table"
-               or type(envelope.sha) ~= "string" then
-                return false
-            end
-            sha = envelope.sha
-        elseif code ~= 404 then
-            return false
-        end
-        local put_body = canonical_encode({
-            message = "KoSummy capa " .. tostring(book.id)
-                .. " " .. now,
-            content = b64_encode(bytes),
-            sha = sha,
-        })
-        local put_code = sync_http_request(
-            "PUT", url, sync_headers(token, put_body), put_body, 15)
-        if put_code == 200 or put_code == 201 then
-            book.coverSync = { hash = hash, updatedAt = now }
-            update.coverBaseHash = hash
-            return true
-        elseif (put_code == 409 or put_code == 422)
-               and attempt == 1 then
-            -- Alguém subiu a mesma capa no meio: relê o sha e
-            -- tenta uma vez mais.
-        else
-            return false
-        end
-    end
-    return false
-end
-
-local function cover_download(book, token, updates)
-    local remote = valid_cover_sync(book.coverSync)
-    if not remote then return false end
-    local code, body = sync_http_request(
-        "GET", cover_sync_url(book.id), sync_headers(token), nil, 15)
-    if code ~= 200 then return false end -- 404 inclusive: pula
-    local envelope = json and json.decode(body or "") or nil
-    if type(envelope) ~= "table" then return false end
-    local bytes = nil
-    if type(envelope.content) == "string"
-       and envelope.content ~= "" then
-        bytes = b64_decode(envelope.content)
-    elseif type(envelope.download_url) == "string" then
-        local dl_code, dl_body = sync_http_request(
-            "GET", envelope.download_url, sync_headers(token), nil, 15)
-        if dl_code == 200 then bytes = dl_body end
-    end
-    if not bytes or validate_cover_image(bytes) ~= "jpg" then
-        return false
-    end
-    -- Arquivo no repo tem que ser a capa que o coverSync anuncia;
-    -- senão não sobrescreve a capa local com outra coisa.
-    if fnv1a_hex(bytes) ~= remote.hash then return false end
-    local filename = tostring(book.id) .. ".jpg"
-    local written = nil
-    for _, dir in ipairs(cover_write_dirs()) do
-        ensure_dir(dir)
-        local path = dir .. "/" .. filename
-        if write_file(path, bytes) then
-            written = path
-            break
-        end
-    end
-    if not written then return false end
-    -- Uma capa velha num caminho procurado antes do gravado
-    -- esconderia a nova: remove as sombras (a substituição é o
-    -- objetivo do download; se não der pra apagar, fica a velha
-    -- na tela até a próxima troca manual).
-    local probe = { id = book.id, cover = "capas/" .. filename }
-    for _, path in ipairs(cover_search_paths(probe)) do
-        if path == written then break end
-        if file_exists(path) then os.remove(path) end
-    end
-    local update = updates[tostring(book.id)] or {}
-    updates[tostring(book.id)] = update
-    update.cover = "capas/" .. filename
-    update.coverSource = "sync"
-    update.needsCover = false
-    update.coverBaseHash = remote.hash
-    update.coverLocalHash = remote.hash
-    update.coverLocalUpdatedAt = remote.updatedAt
-    return true
-end
-
-local function sync_covers(merged, local_info, token, now, opts)
-    local report = { uploaded = 0, downloaded = 0, remaining = 0,
-                     ignored = 0, failed = 0 }
+local function download_cover_urls(merged, local_info, now, opts)
+    local report = { downloaded = 0, remaining = 0, failed = 0 }
     local updates = {}
+    local limit = (opts and opts.cover_limit) or COVER_URL_LIMIT
     local candidates = {}
-    local cover_limit = (opts and opts.cover_limit)
-        or COVER_SYNC_LIMIT
-    -- Prioridade ANTES de hashear: lendo primeiro, recentes depois.
-    -- Assim o orçamento de hash vai pras capas que importam e o
-    -- resto nem é lido nesta sincronização (nunca travar a tela).
-    local ordered = {}
     for _, book in ipairs(merged.books or {}) do
-        ordered[#ordered + 1] = book
-    end
-    table.sort(ordered, function(a, b)
-        local ra, rb = latest_reading(a), latest_reading(b)
-        local la = ra ~= nil and ra.status == "lendo"
-        local lb = rb ~= nil and rb.status == "lendo"
-        if la ~= lb then return la end
-        local ua, ub = a.updatedAt or "", b.updatedAt or ""
-        if ua ~= ub then return ua > ub end
-        return tostring(a.id) < tostring(b.id)
-    end)
-    local hashed = 0
-    for _, book in ipairs(ordered) do
-        local info = local_info[tostring(book.id)]
-        local local_state = local_cover_state(
-            book, info, hashed < COVER_HASH_BUDGET)
-        if local_state.cache_update then hashed = hashed + 1 end
-        if local_state.deferred then
-            report.remaining = report.remaining + 1
-        else
-        local remote = valid_cover_sync(book.coverSync)
-        local base = info and valid_cover_hash(info.coverBaseHash)
-        local local_hash = local_state.hash
-        local local_stamp = (info and info.coverLocalUpdatedAt)
-            or book.updatedAt or ""
-        local remote_won = remote ~= nil and remote.hash ~= base
-            and remote.updatedAt > local_stamp
-        local action = nil
-        if local_hash and remote and local_hash == remote.hash then
-            if base ~= local_hash then
-                local update = updates[tostring(book.id)] or {}
-                updates[tostring(book.id)] = update
-                update.coverBaseHash = local_hash
+        local url = type(book.coverUrl) == "string"
+            and trim(book.coverUrl) or ""
+        if url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://" then
+            local info = local_info[tostring(book.id)]
+            local probe = { id = book.id,
+                            cover = info and info.cover or nil }
+            if not find_cover_file(probe) then
+                local reading = latest_reading(book)
+                candidates[#candidates + 1] = {
+                    book = book, url = url,
+                    lendo = reading ~= nil
+                        and reading.status == "lendo",
+                    updated = book.updatedAt or "",
+                }
             end
-        elseif local_hash
-               and (not remote or local_hash ~= remote.hash)
-               and (local_hash ~= base or not remote)
-               and not remote_won then
-            action = "upload"
-        elseif remote and remote.hash ~= base
-               and remote.hash ~= local_hash
-               and (not local_state.has_cover or remote_won) then
-            action = "download"
-        end
-        if local_state.cache_update
-           and (not info
-                or info.coverLocalHash ~= local_state.cache_update)
-           and action ~= "download" then
-            local update = updates[tostring(book.id)] or {}
-            updates[tostring(book.id)] = update
-            update.coverLocalHash = local_state.cache_update
-        end
-        if action then
-            local reading = latest_reading(book)
-            candidates[#candidates + 1] = {
-                book = book, action = action,
-                path = local_state.path, bytes = local_state.bytes,
-                lendo = reading ~= nil
-                    and reading.status == "lendo",
-                updated = book.updatedAt or "",
-            }
-        elseif local_state.unusable and not remote_won then
-            report.ignored = report.ignored + 1
-        end
         end
     end
-    -- Lendo primeiro, depois book.updatedAt mais recente.
     table.sort(candidates, function(a, b)
         if a.lendo ~= b.lendo then return a.lendo end
         if a.updated ~= b.updated then return a.updated > b.updated end
         return tostring(a.book.id) < tostring(b.book.id)
     end)
-    local uploads, downloads = 0, 0
+    local getter = KoSummy._http_get or http_get
+    local attempts = 0
     for _, candidate in ipairs(candidates) do
-        if candidate.action == "upload" then
-            if uploads >= cover_limit then
-                report.remaining = report.remaining + 1
-            else
-                uploads = uploads + 1
-                local ok = cover_upload(candidate.book, candidate,
-                                        token, now, updates)
-                if ok == true then
-                    report.uploaded = report.uploaded + 1
-                elseif ok ~= "already" then
-                    report.failed = report.failed + 1
+        if attempts >= limit then
+            report.remaining = report.remaining + 1
+        else
+            attempts = attempts + 1
+            local book = candidate.book
+            local ok, content = pcall(getter, candidate.url, 8)
+            local ext = ok and content
+                and validate_cover_image(content) or nil
+            local written = nil
+            if ext then
+                local filename = tostring(book.id) .. "." .. ext
+                for _, dir in ipairs(cover_write_dirs()) do
+                    ensure_dir(dir)
+                    if write_file(dir .. "/" .. filename, content) then
+                        written = filename
+                        break
+                    end
                 end
             end
-        else
-            if downloads >= cover_limit then
-                report.remaining = report.remaining + 1
+            if written then
+                local update = updates[tostring(book.id)] or {}
+                updates[tostring(book.id)] = update
+                update.cover = "capas/" .. written
+                update.coverSource = "link"
+                update.needsCover = false
+                update.coverLocalUpdatedAt = now
+                update.coverLocalHash = written:sub(-4) == ".jpg"
+                    and fnv1a_hex(content) or false
+                report.downloaded = report.downloaded + 1
             else
-                downloads = downloads + 1
-                if cover_download(candidate.book, token, updates) then
-                    report.downloaded = report.downloaded + 1
-                else
-                    report.failed = report.failed + 1
-                end
+                report.failed = report.failed + 1
             end
         end
     end
@@ -2777,6 +2653,8 @@ local function sync_comparable(state)
     return {
         books = state.books or {},
         emotions = state.emotions or {},
+        quotes = state.quotes or {},
+        goal = type(state.goal) == "table" and state.goal or nil,
         manualDays = state.manualDays or {},
         tombstones = state.tombstones or {},
         conflicts = state.conflicts or {},
@@ -2806,13 +2684,13 @@ function EspacoLeituras:do_sync(opts)
     local last_error = nil
     for _ = 1, 3 do
         local code, body = sync_http_request(
-            "GET", SYNC_URL, sync_headers(token), nil)
+            "GET", SYNC_URL, sync_headers(token), nil, 10)
         if not code then
             return false, tostring(body)
         end
         local remote_state, sha = nil, nil
         if code == 404 then
-            remote_state = { books = {}, emotions = {},
+            remote_state = { books = {}, emotions = {}, quotes = {},
                              manualDays = {}, tombstones = {},
                              conflicts = {} }
         elseif code == 200 then
@@ -2831,7 +2709,7 @@ function EspacoLeituras:do_sync(opts)
                 -- o conteúdo inline, só o endereço pra baixar.
                 local dl_code, dl_body = sync_http_request(
                     "GET", envelope.download_url,
-                    sync_headers(token), nil)
+                    sync_headers(token), nil, 10)
                 if dl_code == 200 then raw = dl_body end
             end
             local decoded = raw and json and json.decode(raw) or nil
@@ -2850,18 +2728,15 @@ function EspacoLeituras:do_sync(opts)
             lastSyncAt = self.data.lastSyncAt,
             now = synced_at,
         })
-        -- Capas depois da mescla e antes do PUT final: coverSync
-        -- novo viaja no mesmo PUT; falha numa capa não quebra os
-        -- dados (só conta no relatório).
-        -- Capas SÓ no sync manual: na automática (abertura) elas
-        -- bloqueavam a tela por minutos (hash + dezenas de
-        -- requisições sequenciais). Dados sempre sincronizam.
-        local covers = { uploaded = 0, downloaded = 0,
-                         remaining = 0, ignored = 0, failed = 0 }
+        -- Capas pelo link (spec v3): só BAIXA coverUrl de livro
+        -- sem capa local, lotes pequenos e SÓ no sync manual —
+        -- na automática (abertura) rede extra bloqueava a tela
+        -- (v2.6.0). Falha num link não quebra os dados.
+        local covers = { downloaded = 0, remaining = 0, failed = 0 }
         local cover_updates = {}
         if opts and opts.covers then
-            covers, cover_updates = sync_covers(
-                merged, local_cover_info, token, synced_at, opts)
+            covers, cover_updates = download_cover_urls(
+                merged, local_cover_info, synced_at, opts)
         end
         local unchanged = code == 200
             and canonical_encode(sync_comparable(merged))
@@ -2876,6 +2751,8 @@ function EspacoLeituras:do_sync(opts)
                 owner = "Gus",
                 books = merged.books,
                 emotions = merged.emotions,
+                quotes = merged.quotes,
+                goal = merged.goal,
                 manualDays = merged.manualDays,
                 tombstones = merged.tombstones,
                 conflicts = merged.conflicts,
@@ -2886,7 +2763,8 @@ function EspacoLeituras:do_sync(opts)
                 sha = sha,
             })
             local put_code, put_resp = sync_http_request(
-                "PUT", SYNC_URL, sync_headers(token, put_body), put_body)
+                "PUT", SYNC_URL, sync_headers(token, put_body),
+                put_body, 10)
             if not put_code then
                 return false, tostring(put_resp)
             elseif put_code == 200 or put_code == 201 then
@@ -2925,10 +2803,8 @@ function EspacoLeituras:do_sync(opts)
                 created = code == 404,
                 unchanged = unchanged,
                 new_conflicts = report.new_conflicts,
-                covers_uploaded = covers.uploaded,
                 covers_downloaded = covers.downloaded,
                 covers_remaining = covers.remaining,
-                covers_ignored = covers.ignored,
                 covers_failed = covers.failed,
             }
         end
@@ -2953,10 +2829,11 @@ local function sync_conflict_text(conflicts)
     return text
 end
 
--- manual=true: botão Sincronizar (explica token, pode ligar o
--- Wi-Fi, sempre responde). manual=false: abertura do KoSummy
--- (silencioso, só com Wi-Fi já ligado e token presente; só fala
--- se houver conflito de resenha).
+-- manual=true: botão Sincronizar (explica token, sempre
+-- responde, mas NUNCA liga/espera Wi-Fi nem tenta rede sem
+-- conexão confirmada). manual=false: abertura do KoSummy
+-- (silencioso, só com Wi-Fi já conectado e token presente; só
+-- fala se houver conflito de resenha).
 function EspacoLeituras:sync_now(manual)
     self:load_data()
     pcall(function() self:consume_token_deposit() end)
@@ -2985,8 +2862,21 @@ function EspacoLeituras:sync_now(manual)
         self._syncing = true
         self._last_sync_attempt = os.time()
         local ok, success, result = pcall(function()
-            return self:do_sync({ covers = manual,
-                cover_limit = COVER_SYNC_LIMIT })
+            local sync_ok, sync_result = self:do_sync({
+                covers = manual, cover_limit = COVER_URL_LIMIT })
+            if sync_ok and manual then
+                -- Perguntas do Contexto vão/voltam no sync manual;
+                -- falha nelas não desfaz o sync de dados.
+                local pok, perg = pcall(function()
+                    return self:sync_perguntas()
+                end)
+                if pok and type(perg) == "table" then
+                    sync_result.perguntas = perg
+                elseif not pok then
+                    sync_result.perguntas = { error = tostring(perg) }
+                end
+            end
+            return sync_ok, sync_result
         end)
         self._syncing = false
         if not ok then
@@ -3019,28 +2909,40 @@ function EspacoLeituras:sync_now(manual)
                     text = text .. ".\n\nKindle e Constela "
                         .. "conversando sem um apagar o outro."
                 end
-                local up = result.covers_uploaded or 0
                 local down = result.covers_downloaded or 0
                 local rest = result.covers_remaining or 0
-                local ignored = result.covers_ignored or 0
                 local failed = result.covers_failed or 0
-                if up + down + rest + ignored + failed > 0 then
-                    text = text .. "\n\nCapas: " .. up
-                        .. " enviada(s), " .. down .. " baixada(s)"
+                if down + rest + failed > 0 then
+                    text = text .. "\n\nCapas pelo link: " .. down
+                        .. " baixada(s)"
                     if rest > 0 then
                         text = text .. ", " .. rest
                             .. " restante(s) pra próxima "
                             .. "sincronização"
                     end
-                    if ignored > 0 then
-                        text = text .. ", " .. ignored
-                            .. " ignorada(s) (PNG ou grande demais)"
-                    end
                     if failed > 0 then
                         text = text .. ", " .. failed
-                            .. " falha(s) (tenta de novo na próxima)"
+                            .. " falha(s) (link quebrado? tenta "
+                            .. "Buscar capa na ficha)"
                     end
                     text = text .. "."
+                end
+                local perg = result.perguntas
+                if perg then
+                    if perg.sent and perg.sent > 0 then
+                        text = text .. "\n\nContexto: " .. perg.sent
+                            .. " pergunta(s) enviada(s) pra Summy."
+                    end
+                    if perg.new_answers and perg.new_answers > 0 then
+                        text = text .. "\n\nContexto: " .. perg.new_answers
+                            .. " resposta(s) nova(s) da Summy ✦ "
+                            .. "Abre Sobre → Contexto pra ler."
+                    end
+                    if perg.error then
+                        text = text .. "\n\nContexto: não consegui "
+                            .. "conferir as perguntas agora ("
+                            .. perg.error .. ")."
+                    end
                 end
                 show_info(text, 6)
             end
@@ -3053,6 +2955,16 @@ function EspacoLeituras:sync_now(manual)
         return false
     end
     local function scheduled_attempt()
+        -- Reconferir na hora de executar: o Wi-Fi pode ter caído
+        -- (ou nunca ter conectado) entre o toque e a execução.
+        if not wifi_connected() then
+            if manual then
+                show_info("Sem Wi-Fi não consigo sincronizar, divo.\n\n"
+                    .. "Liga o Wi-Fi do Kindle e toca em "
+                    .. "Sincronizar de novo.")
+            end
+            return false
+        end
         if manual then
             show_info("Sincronizando com o Constela… "
                 .. "pode levar alguns segundos, divo.")
@@ -3065,17 +2977,6 @@ function EspacoLeituras:sync_now(manual)
     end
     if wifi_connected() then return scheduled_attempt() end
     if not manual then return false end
-    local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
-    if ok_nm and NetworkMgr and NetworkMgr.turnOnWifiAndWaitForConnection
-       and KoSummy._wifi_connected == nil then
-        show_info("Ligando o Wi-Fi pra sincronizar…")
-        local ok_call = pcall(function()
-            NetworkMgr:turnOnWifiAndWaitForConnection(function()
-                scheduled_attempt()
-            end)
-        end)
-        if ok_call then return true end
-    end
     show_info("Sem Wi-Fi não consigo sincronizar, divo.\n\n"
         .. "Liga o Wi-Fi do Kindle e toca em Sincronizar de novo.")
     return false
@@ -3105,6 +3006,945 @@ function EspacoLeituras:maybe_auto_sync()
     return self:sync_now(false)
 end
 
+
+
+---------------------------------------------------------------------------
+-- truncate() da UI é definido mais abaixo; aqui vai o mesmo
+-- corte sem partir UTF-8, local a este bloco.
+local function truncate_text(text, max_chars)
+    text = tostring(text or "")
+    if #text <= max_chars then return text end
+    local cut = text:sub(1, max_chars)
+    while #cut > 0 do
+        local byte = cut:byte(#cut)
+        if byte < 0x80 or byte >= 0xC0 then break end
+        cut = cut:sub(1, #cut - 1)
+    end
+    return cut .. "…"
+end
+
+-- Citações (v2.7.0): trecho selecionado no livro vira citação
+-- sincronizável com o Constela (spec v3: quotes + tombstone).
+---------------------------------------------------------------------------
+
+function EspacoLeituras:quotes_for(book_id)
+    self:load_data()
+    local out = {}
+    for _, quote in ipairs(self.data.quotes or {}) do
+        if book_id == nil
+           or tostring(quote.bookId) == tostring(book_id) then
+            out[#out + 1] = quote
+        end
+    end
+    table.sort(out, function(a, b)
+        return tostring(a.createdAt or "") > tostring(b.createdAt or "")
+    end)
+    return out
+end
+
+-- Grava citação (dedupe: mesmo livro + mesmo texto não duplica).
+-- Devolve a citação e true se era nova.
+function EspacoLeituras:add_quote(book, text, page)
+    self:load_data()
+    text = trim(text)
+    if not book or text == "" then return nil, false end
+    for _, quote in ipairs(self.data.quotes or {}) do
+        if tostring(quote.bookId) == tostring(book.id)
+           and trim(quote.text) == text then
+            return quote, false
+        end
+    end
+    local quote = {
+        id = self:new_sync_id(),
+        bookId = book.id,
+        text = text,
+        page = as_number(page),
+        createdAt = now_iso(),
+        updatedAt = now_iso(),
+    }
+    self.data.quotes = self.data.quotes or {}
+    self.data.quotes[#self.data.quotes + 1] = quote
+    self:save_data()
+    return quote, true
+end
+
+function EspacoLeituras:delete_quote(quote)
+    self:load_data()
+    for i, q in ipairs(self.data.quotes or {}) do
+        if tostring(q.id) == tostring(quote.id) then
+            table.remove(self.data.quotes, i)
+            break
+        end
+    end
+    self:add_tombstone("quote", quote.id, quote.bookId)
+    self:save_data()
+    return true
+end
+
+local function book_by_id(self, id)
+    for _, book in ipairs(self.data.books or {}) do
+        if tostring(book.id) == tostring(id) then return book end
+    end
+    return nil
+end
+
+function EspacoLeituras:show_quote_detail(quote)
+    local book = book_by_id(self, quote.bookId)
+    local dialog
+    local lines = { "“" .. as_text(quote.text) .. "”", "" }
+    if book then
+        lines[#lines + 1] = as_text(book.title)
+            .. (book.author and (" · " .. as_text(book.author)) or "")
+    end
+    if as_number(quote.page) then
+        lines[#lines + 1] = "página " .. quote.page
+    end
+    dialog = ButtonDialog:new{
+        title = "Citação ✦",
+        buttons = {
+            { { text = "Ler inteira", callback = function()
+                    UIManager:close(dialog)
+                    show_text("Citação ✦", table.concat(lines, "\n"))
+                end } },
+            { { text = "Excluir citação", callback = function()
+                    UIManager:close(dialog)
+                    UIManager:show(ConfirmBox:new{
+                        text = "Excluir esta citação? Na próxima "
+                            .. "sincronização ela some do Constela "
+                            .. "também.",
+                        ok_text = "Excluir",
+                        cancel_text = "Cancelar",
+                        ok_callback = function()
+                            self:delete_quote(quote)
+                            show_info("Citação excluída.")
+                        end,
+                    })
+                end } },
+            { { text = "Fechar", callback = function()
+                    UIManager:close(dialog) end } },
+        },
+    }
+    UIManager:show(dialog)
+end
+
+-- Tela de citações: de um livro ou todas. Menu do KOReader
+-- (pagina sozinho); tocar abre o detalhe.
+function EspacoLeituras:show_quotes(book)
+    self:load_data()
+    local quotes = self:quotes_for(book and book.id or nil)
+    if #quotes == 0 then
+        show_text("Citações ✦",
+            "Nenhuma citação guardada ainda, divo.\n\n"
+            .. "Abre um livro, seleciona o trecho que te "
+            .. "atravessou e toca em “Salvar citação” no menu "
+            .. "da seleção (ou Ferramentas → KoSummy → "
+            .. "Citação do trecho selecionado). Ela sincroniza "
+            .. "com o Constela.")
+        return
+    end
+    local items = {}
+    for _, quote in ipairs(quotes) do
+        local b = book_by_id(self, quote.bookId)
+        local label = "“" .. truncate_text(trim(quote.text)
+            :gsub("%s+", " "), 90) .. "”"
+        if not book and b then
+            label = label .. " — " .. as_text(b.title)
+        end
+        if as_number(quote.page) then
+            label = label .. " · p. " .. quote.page
+        end
+        items[#items + 1] = {
+            text = label,
+            callback = guarded(function()
+                self:show_quote_detail(quote)
+            end),
+        }
+    end
+    local menu = Menu:new{
+        title = book and ("Citações — " .. as_text(book.title))
+            or "Citações ✦ (" .. #quotes .. ")",
+        item_table = items,
+        width = math.floor(Screen:getWidth() * 0.94),
+        height = math.floor(Screen:getHeight() * 0.9),
+    }
+    UIManager:show(menu)
+end
+
+---------------------------------------------------------------------------
+-- Seleção de texto no livro aberto (citação + Contexto).
+-- Caminhos, em ordem: menu de seleção do KOReader
+-- (ui.highlight:addToHighlightDialog, registrado no init quando
+-- existir), seleção atual (ui.highlight.selected_text) e último
+-- destaque/anotação. Só o aparelho real confirma qual caminho a
+-- versão do KOReader do Gus expõe; todos são tentados em pcall.
+---------------------------------------------------------------------------
+
+function EspacoLeituras:current_selection()
+    local highlight = self.ui and self.ui.highlight
+    if highlight then
+        local selected = highlight.selected_text
+        if type(selected) == "table"
+           and type(selected.text) == "string"
+           and trim(selected.text) ~= "" then
+            return trim(selected.text), "seleção"
+        end
+        if type(selected) == "string" and trim(selected) ~= "" then
+            return trim(selected), "seleção"
+        end
+        if highlight.getSelectedText then
+            local ok, text = pcall(function()
+                return highlight:getSelectedText()
+            end)
+            if ok and type(text) == "string" and trim(text) ~= "" then
+                return trim(text), "seleção"
+            end
+        end
+    end
+    local annotation = self.ui and self.ui.annotation
+    local annotations = annotation and annotation.annotations
+    if type(annotations) == "table" then
+        for i = #annotations, 1, -1 do
+            local item = annotations[i]
+            if type(item) == "table"
+               and type(item.text) == "string"
+               and trim(item.text) ~= "" then
+                return trim(item.text), "último destaque",
+                    as_number(item.pageno) or as_number(item.page)
+            end
+        end
+    end
+    return nil
+end
+
+-- Livro aberto associado/criado (ação explícita do Gus cria mesmo
+-- com registro automático desligado).
+function EspacoLeituras:ensure_open_book()
+    self:load_data()
+    local info = self:open_book_info()
+    if not info or not info.title then return nil, info end
+    local book = self:match_open_book(info)
+        or self:auto_register_open_book(true)
+    return book, info
+end
+
+function EspacoLeituras:save_quote_from_selection(selected_text)
+    self:load_data()
+    local text = trim(selected_text)
+    local page = nil
+    if text == "" then
+        local source
+        text, source, page = self:current_selection()
+        text = trim(text)
+    end
+    if text == "" then
+        show_info("Seleciona um trecho do livro primeiro, divo — "
+            .. "segura no texto, arrasta e aí toca em "
+            .. "“Salvar citação”.", 8)
+        return false
+    end
+    local book, info = self:ensure_open_book()
+    if not book then
+        show_info("Não reconheci o livro aberto pra guardar a "
+            .. "citação, divo. Abre o livro e tenta de novo.", 8)
+        return false
+    end
+    page = page or (info and as_number(info.page))
+    local quote, is_new = self:add_quote(book, text, page)
+    if not quote then
+        show_info("Não consegui guardar a citação, divo.")
+        return false
+    end
+    show_info(is_new
+        and ("Citação guardada ✦\n" .. as_text(book.title)
+            .. (page and (" · página " .. page) or "")
+            .. "\nEla vai pro Constela na sincronização.")
+        or "Essa citação já tava guardada, divo ✦", 6)
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Contexto (Summy) estilo X-Ray (v2.7.0): palavra/trecho
+-- selecionado vira pergunta no perguntas.json do cofre privado;
+-- a Summy responde pela integração do GitHub e a fichinha volta
+-- na sincronização. Sem Wi-Fi/token: fila local, envia no
+-- próximo sync manual. Uma requisição por vez, timeout curto,
+-- nunca espera Wi-Fi nem trava a tela além de segundos.
+---------------------------------------------------------------------------
+
+local PERGUNTAS_URL = "https://api.github.com/repos/megusand/"
+    .. "constela-dados/contents/perguntas.json"
+
+local function perguntas_state(self)
+    self:load_data()
+    if type(self.data.perguntas) ~= "table" then
+        self.data.perguntas = {}
+    end
+    local state = self.data.perguntas
+    if type(state.fila) ~= "table" then state.fila = {} end
+    if type(state.respostas) ~= "table" then state.respostas = {} end
+    if type(state.lidas) ~= "table" then state.lidas = {} end
+    return state
+end
+
+-- Mescla perguntas locais (fila + conhecidas) com as do repo:
+-- união por id; respondida vence pendente; senão updatedAt/
+-- createdAt maior. Devolve lista mesclada ordenada por createdAt.
+local function merge_perguntas(local_list, remote_list)
+    local by_id, order = {}, {}
+    local function consider(pergunta)
+        if type(pergunta) ~= "table" or pergunta.id == nil then
+            return
+        end
+        local key = tostring(pergunta.id)
+        local existing = by_id[key]
+        if not existing then
+            by_id[key] = pergunta
+            order[#order + 1] = pergunta
+            return
+        end
+        local function rank(p)
+            return (p.status == "respondida" and 2 or 1) .. "|"
+                .. tostring(p.updatedAt or p.respondidaEm
+                            or p.createdAt or "")
+        end
+        if rank(pergunta) > rank(existing) then
+            for i, item in ipairs(order) do
+                if item == existing then order[i] = pergunta break end
+            end
+            by_id[key] = pergunta
+        end
+    end
+    for _, pergunta in ipairs(local_list or {}) do consider(pergunta) end
+    for _, pergunta in ipairs(remote_list or {}) do consider(pergunta) end
+    table.sort(order, function(a, b)
+        return tostring(a.createdAt or "") < tostring(b.createdAt or "")
+    end)
+    return order
+end
+
+-- Envia a fila e busca respostas (GET → mescla → PUT se mudou,
+-- retry 409/422 uma vez relendo). Devolve relatório
+-- {sent, new_answers, pending} ou {error=...}. Sem Wi-Fi/token:
+-- zero rede, fila intacta.
+function EspacoLeituras:sync_perguntas()
+    local state = perguntas_state(self)
+    local token = self.data.syncToken
+    if type(token) ~= "string" or token == "" then
+        return { error = "sem token guardado", sent = 0,
+                 new_answers = 0, pending = #state.fila }
+    end
+    if not wifi_connected() then
+        return { error = "sem Wi-Fi", sent = 0,
+                 new_answers = 0, pending = #state.fila }
+    end
+    local known_answered = {}
+    for _, pergunta in ipairs(state.respostas) do
+        if pergunta.status == "respondida" then
+            known_answered[tostring(pergunta.id)] = true
+        end
+    end
+    local local_all = {}
+    for _, pergunta in ipairs(state.respostas) do
+        local_all[#local_all + 1] = pergunta
+    end
+    local queued_ids = {}
+    for _, pergunta in ipairs(state.fila) do
+        local_all[#local_all + 1] = pergunta
+        queued_ids[tostring(pergunta.id)] = true
+    end
+    local last_error = nil
+    for _ = 1, 2 do
+        local code, body = sync_http_request(
+            "GET", PERGUNTAS_URL, sync_headers(token), nil, 10)
+        if not code then
+            return { error = tostring(body), sent = 0,
+                     new_answers = 0, pending = #state.fila }
+        end
+        local remote_list, sha = {}, nil
+        if code == 200 then
+            local envelope = json and json.decode(body or "") or nil
+            if type(envelope) ~= "table"
+               or type(envelope.content) ~= "string" then
+                return { error = "resposta do GitHub ilegível",
+                         sent = 0, new_answers = 0,
+                         pending = #state.fila }
+            end
+            sha = envelope.sha
+            local raw = nil
+            if envelope.content ~= "" then
+                raw = b64_decode(envelope.content)
+            elseif type(envelope.download_url) == "string" then
+                local dl_code, dl_body = sync_http_request(
+                    "GET", envelope.download_url,
+                    sync_headers(token), nil, 10)
+                if dl_code == 200 then raw = dl_body end
+            end
+            local decoded = raw and json and json.decode(raw) or nil
+            if type(decoded) ~= "table"
+               or type(decoded.perguntas) ~= "table" then
+                return { error = "perguntas.json ilegível no GitHub",
+                         sent = 0, new_answers = 0,
+                         pending = #state.fila }
+            end
+            remote_list = decoded.perguntas
+        elseif code ~= 404 then
+            return { error = github_error_message(code, body),
+                     sent = 0, new_answers = 0,
+                     pending = #state.fila }
+        end
+        local merged = merge_perguntas(local_all, remote_list)
+        local unchanged = code == 200
+            and canonical_encode(merged)
+                == canonical_encode(merge_perguntas(remote_list, {}))
+        local put_ok = unchanged
+        if not unchanged then
+            local payload = {
+                schemaVersion = 1,
+                app = "kosummy-perguntas",
+                syncedAt = now_iso(),
+                perguntas = merged,
+            }
+            local put_body = canonical_encode({
+                message = "KoSummy contexto " .. now_iso(),
+                content = b64_encode(canonical_encode(payload)),
+                sha = sha,
+            })
+            local put_code, put_resp = sync_http_request(
+                "PUT", PERGUNTAS_URL, sync_headers(token, put_body),
+                put_body, 10)
+            if not put_code then
+                return { error = tostring(put_resp), sent = 0,
+                         new_answers = 0, pending = #state.fila }
+            elseif put_code == 200 or put_code == 201 then
+                put_ok = true
+            elseif put_code == 409 or put_code == 422 then
+                last_error = "o arquivo de perguntas mudou no meio"
+            else
+                return { error = github_error_message(put_code,
+                                                       put_resp),
+                         sent = 0, new_answers = 0,
+                         pending = #state.fila }
+            end
+        end
+        if put_ok then
+            local sent = 0
+            for id in pairs(queued_ids) do
+                sent = sent + 1
+            end
+            local new_answers, pending = 0, 0
+            for _, pergunta in ipairs(merged) do
+                if pergunta.status == "respondida"
+                   and not known_answered[tostring(pergunta.id)] then
+                    new_answers = new_answers + 1
+                end
+                if pergunta.status ~= "respondida" then
+                    pending = pending + 1
+                end
+            end
+            state.respostas = merged
+            state.fila = {}
+            self:save_data()
+            return { sent = sent, new_answers = new_answers,
+                     pending = pending }
+        end
+    end
+    return { error = last_error or "não consegui conferir",
+             sent = 0, new_answers = 0, pending = #state.fila }
+end
+
+function EspacoLeituras:unread_answers_count()
+    local state = perguntas_state(self)
+    local count = 0
+    for _, pergunta in ipairs(state.respostas) do
+        if pergunta.status == "respondida"
+           and not state.lidas[tostring(pergunta.id)] then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+-- Cria a pergunta, guarda na fila e tenta enviar na hora (com
+-- Wi-Fi + token). Sem rede: fica na fila pro próximo sync manual.
+function EspacoLeituras:ask_contexto(book, info, trecho, pergunta)
+    local state = perguntas_state(self)
+    trecho = trim(trecho)
+    if trecho == "" then return nil end
+    local words = 0
+    for _ in trecho:gmatch("%S+") do words = words + 1 end
+    local item = {
+        id = self:new_sync_id(),
+        bookId = book and book.id or nil,
+        bookTitle = book and book.title
+            or (info and info.title) or "",
+        author = book and book.author
+            or (info and info.authors) or "",
+        page = info and as_number(info.page) or nil,
+        percent = info and as_number(info.percent) or nil,
+        trecho = trecho,
+        palavra = words <= 4 and trecho or "",
+        pergunta = trim(pergunta),
+        status = "pendente",
+        createdAt = now_iso(),
+        updatedAt = now_iso(),
+    }
+    state.fila[#state.fila + 1] = item
+    self:save_data()
+    if wifi_connected()
+       and type(self.data.syncToken) == "string"
+       and self.data.syncToken ~= "" then
+        show_info("Perguntando pra Summy…")
+        local function attempt()
+            local ok, report = pcall(function()
+                return self:sync_perguntas()
+            end)
+            if ok and type(report) == "table" and not report.error then
+                show_info("Pergunta enviada pra Summy ✦\n"
+                    .. "Ela responde em alguns minutos; sincroniza "
+                    .. "de novo (ou abre Sobre → Contexto) pra ver "
+                    .. "a fichinha.", 8)
+            else
+                show_info("Guardei sua pergunta na fila, divo — "
+                    .. "não consegui enviar agora ("
+                    .. tostring(ok and report and report.error
+                                or report)
+                    .. "). Ela vai no próximo Sincronizar.", 8)
+            end
+        end
+        if UIManager.scheduleIn then
+            UIManager:scheduleIn(0.3, guarded(attempt))
+        else
+            attempt()
+        end
+    elseif not wifi_connected() then
+        show_info("Pergunta guardada na fila, divo ✦\n"
+            .. "Sem Wi-Fi agora: ela vai pra Summy no próximo "
+            .. "Sincronizar com Wi-Fi ligado.", 8)
+    else
+        show_info("Pergunta guardada na fila, divo ✦\n"
+            .. "Pra ela chegar na Summy preciso do token "
+            .. "(kosummy-sync-token.txt pelo Kodrop, igual ao "
+            .. "Sincronizar).", 8)
+    end
+    return item
+end
+
+-- Fluxo do botão/menu "Contexto (Summy)": seleção (ou texto
+-- digitado), pergunta opcional, envia ou enfileira.
+function EspacoLeituras:contexto_from_selection(selected_text)
+    self:load_data()
+    local trecho = trim(selected_text)
+    if trecho == "" then
+        trecho = trim(self:current_selection())
+    end
+    local book, info = self:ensure_open_book()
+    local function ask_optional(final_trecho)
+        local dialog
+        dialog = InputDialog:new{
+            title = "Contexto (Summy) — pergunta opcional",
+            input = "",
+            input_hint = "ex.: o que essa palavra quer dizer aqui? "
+                .. "(vazio = contexto geral)",
+            buttons = { {
+                { text = "Cancelar", id = "close",
+                  callback = function() UIManager:close(dialog) end },
+                { text = "Perguntar pra Summy", is_enter_default = true,
+                  callback = function()
+                      local pergunta = trim(dialog:getInputText())
+                      UIManager:close(dialog)
+                      self:ask_contexto(book, info, final_trecho,
+                                        pergunta)
+                  end },
+            } },
+        }
+        UIManager:show(dialog)
+        dialog:onShowKeyboard()
+    end
+    if trecho ~= "" then
+        ask_optional(trecho)
+        return true
+    end
+    -- Sem seleção: digita a palavra/trecho na mão.
+    local dialog
+    dialog = InputDialog:new{
+        title = "Contexto (Summy) — palavra ou trecho",
+        input = "",
+        input_hint = "cola ou digita a palavra/trecho em inglês",
+        buttons = { {
+            { text = "Cancelar", id = "close",
+              callback = function() UIManager:close(dialog) end },
+            { text = "Continuar", is_enter_default = true,
+              callback = function()
+                  local typed = trim(dialog:getInputText())
+                  UIManager:close(dialog)
+                  if typed == "" then
+                      show_info("Sem palavra não tem contexto, divo.")
+                      return
+                  end
+                  ask_optional(typed)
+              end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+    return true
+end
+
+function EspacoLeituras:show_pergunta_detail(pergunta)
+    local state = perguntas_state(self)
+    if pergunta.status == "respondida" then
+        state.lidas[tostring(pergunta.id)] = true
+        self:save_data()
+    end
+    local lines = {}
+    if as_text(pergunta.palavra) ~= "" then
+        lines[#lines + 1] = "“" .. as_text(pergunta.palavra) .. "”"
+        lines[#lines + 1] = ""
+    end
+    lines[#lines + 1] = "Trecho: “" .. as_text(pergunta.trecho) .. "”"
+    lines[#lines + 1] = ""
+    local where = as_text(pergunta.bookTitle)
+    if as_text(pergunta.author) ~= "" then
+        where = where .. " · " .. as_text(pergunta.author)
+    end
+    if as_number(pergunta.page) then
+        where = where .. " · página " .. pergunta.page
+    end
+    if where ~= "" then
+        lines[#lines + 1] = where
+        lines[#lines + 1] = ""
+    end
+    if as_text(pergunta.pergunta) ~= "" then
+        lines[#lines + 1] = "Você perguntou: "
+            .. as_text(pergunta.pergunta)
+        lines[#lines + 1] = ""
+    end
+    if pergunta.status == "respondida"
+       and as_text(pergunta.resposta) ~= "" then
+        lines[#lines + 1] = "Summy ✦"
+        lines[#lines + 1] = as_text(pergunta.resposta)
+    else
+        lines[#lines + 1] = "A Summy ainda não respondeu, divo. "
+            .. "Sincroniza daqui a alguns minutos pra conferir."
+    end
+    show_text("Contexto (Summy)", table.concat(lines, "\n"))
+end
+
+-- Tela de respostas do Contexto (+ fila pendente).
+function EspacoLeituras:show_contexto()
+    local state = perguntas_state(self)
+    local all = merge_perguntas(state.respostas, state.fila)
+    local items = { {
+        text = "↻ Sincronizar contexto (enviar fila e buscar "
+            .. "respostas)",
+        callback = guarded(function()
+            if not wifi_connected() then
+                show_info("Sem Wi-Fi não consigo conferir o "
+                    .. "Contexto, divo. Liga o Wi-Fi e tenta de "
+                    .. "novo — sua fila continua guardada.")
+                return
+            end
+            show_info("Conferindo com a Summy…")
+            local function attempt()
+                local ok, report = pcall(function()
+                    return self:sync_perguntas()
+                end)
+                if ok and type(report) == "table"
+                   and not report.error then
+                    show_info("Contexto conferido ✦ "
+                        .. (report.new_answers or 0)
+                        .. " resposta(s) nova(s), "
+                        .. (report.pending or 0)
+                        .. " aguardando.", 6)
+                    self:show_contexto()
+                else
+                    show_info("Não consegui conferir agora: "
+                        .. tostring(ok and report and report.error
+                                    or report), 8)
+                end
+            end
+            if UIManager.scheduleIn then
+                UIManager:scheduleIn(0.3, guarded(attempt))
+            else
+                attempt()
+            end
+        end),
+    } }
+    if #all == 0 then
+        items[#items + 1] = {
+            text = "Nenhuma pergunta ainda — seleciona uma palavra "
+                .. "no livro e toca em Contexto (Summy)",
+            callback = function() end,
+        }
+    end
+    for i = #all, 1, -1 do
+        local pergunta = all[i]
+        local mark = pergunta.status == "respondida"
+            and (state.lidas[tostring(pergunta.id)] and "○ " or "● ")
+            or "… "
+        local label = mark .. truncate_text(
+            (as_text(pergunta.palavra) ~= ""
+                and pergunta.palavra or pergunta.trecho or "")
+                :gsub("%s+", " "), 60)
+        if as_text(pergunta.bookTitle) ~= "" then
+            label = label .. " — "
+                .. truncate_text(as_text(pergunta.bookTitle), 30)
+        end
+        label = label .. (pergunta.status == "respondida"
+            and " · respondida" or " · aguardando a Summy")
+        items[#items + 1] = {
+            text = label,
+            callback = guarded(function()
+                self:show_pergunta_detail(pergunta)
+            end),
+        }
+    end
+    local menu = Menu:new{
+        title = "Contexto (Summy) ✦",
+        item_table = items,
+        width = math.floor(Screen:getWidth() * 0.94),
+        height = math.floor(Screen:getHeight() * 0.9),
+    }
+    UIManager:show(menu)
+end
+
+---------------------------------------------------------------------------
+-- Buscar capa (v2.7.0): candidatas de fontes boas (Skoob,
+-- Goodreads, Amazon, Google Books identificado; NUNCA Google
+-- Imagens), Gus escolhe a edição, capa entra local e o coverUrl
+-- sincroniza pro Constela baixar a mesma. Parsers best-effort
+-- espelhando os do Constela: essas fontes não têm API aberta,
+-- então a busca pode voltar vazia se bloquearem/mudarem o HTML —
+-- aí a mensagem é graciosa e capa por link continua valendo.
+---------------------------------------------------------------------------
+
+local function cover_decode_entities(text)
+    return tostring(text or "")
+        :gsub("&amp;", "&"):gsub("&quot;", '"')
+        :gsub("&#0?39;", "'"):gsub("&lt;", "<"):gsub("&gt;", ">")
+end
+
+local function parse_google_books_covers(json_text)
+    local out = {}
+    local decoded = json and json.decode(json_text or "") or nil
+    if type(decoded) ~= "table" then return out end
+    for _, item in ipairs(decoded.items or {}) do
+        local volume = type(item) == "table" and item.volumeInfo or nil
+        if type(volume) == "table" then
+            local links = type(volume.imageLinks) == "table"
+                and volume.imageLinks or {}
+            local img = links.thumbnail or links.smallThumbnail
+            if type(img) == "string" and img ~= "" then
+                local authors = {}
+                for _, author in ipairs(volume.authors or {}) do
+                    authors[#authors + 1] = tostring(author)
+                end
+                out[#out + 1] = {
+                    source = "Google Books",
+                    url = img:gsub("^http:", "https:"),
+                    title = as_text(volume.title),
+                    author = table.concat(authors, ", "),
+                    publisher = as_text(volume.publisher),
+                    year = as_text(volume.publishedDate):sub(1, 4),
+                }
+            end
+        end
+    end
+    return out
+end
+
+local COVER_HOST_OK = { "gr%-assets%.com", "media%-amazon%.com",
+    "images%-amazon%.com", "skoob", "skeelo",
+    "s3%.amazonaws%.com", "books%.google" }
+
+local function parse_html_cover_candidates(html, source)
+    local out, seen = {}, {}
+    html = tostring(html or "")
+    for tag in html:gmatch("<[iI][mM][gG][^>]*>") do
+        local src = tag:match('[dD][aA][tT][aA]%-[sS][rR][cC]%s*=%s*"([^"]+)"')
+            or tag:match('[sS][rR][cC]%s*=%s*"([^"]+)"')
+            or tag:match("[dD][aA][tT][aA]%-[sS][rR][cC]%s*=%s*'([^']+)'")
+            or tag:match("[sS][rR][cC]%s*=%s*'([^']+)'")
+        if src then
+            src = cover_decode_entities(src)
+            if src:sub(1, 2) == "//" then src = "https:" .. src end
+            local host_ok = false
+            for _, pattern in ipairs(COVER_HOST_OK) do
+                if src:lower():find(pattern) then
+                    host_ok = true
+                    break
+                end
+            end
+            local lower = src:lower()
+            local junk = lower:find("sprite", 1, true)
+                or lower:find("logo", 1, true)
+                or lower:find("icon", 1, true)
+                or lower:find("avatar", 1, true)
+                or lower:find("placeholder", 1, true)
+                or lower:find("no-cover", 1, true)
+                or lower:find("sem-capa", 1, true)
+            if src:sub(1, 8) == "https://" and host_ok and not junk then
+                -- Amazon: tira o sufixo de tamanho (imagem maior).
+                local big = src:gsub("%._[%w_,]+_%.(jpe?g)$", ".%1")
+                    :gsub("%._[%w_,]+_%.(png)$", ".%1")
+                if not seen[big] then
+                    seen[big] = true
+                    local alt = tag:match('[aA][lL][tT]%s*=%s*"([^"]*)"')
+                        or ""
+                    out[#out + 1] = {
+                        source = source, url = big,
+                        title = cover_decode_entities(alt),
+                        author = "", publisher = "", year = "",
+                    }
+                    if #out >= 12 then break end
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function cover_search_urls(title, author)
+    local function enc(text)
+        return (tostring(text or ""):gsub("[^%w%-%._~]", function(c)
+            return string.format("%%%02X", c:byte())
+        end))
+    end
+    local q = enc(trim(as_text(title) .. " " .. as_text(author)))
+    local gq = enc('intitle:"' .. as_text(title) .. '"'
+        .. (trim(author) ~= ""
+            and (' inauthor:"' .. as_text(author) .. '"') or ""))
+    return {
+        { source = "Skoob",
+          url = "https://www.skoob.com.br/pt/search?query=" .. q },
+        { source = "Goodreads",
+          url = "https://www.goodreads.com/search?q=" .. q
+              .. "&search_type=books" },
+        { source = "Amazon",
+          url = "https://www.amazon.com.br/s?k=" .. q
+              .. "&i=stripbooks" },
+        { source = "Google Books",
+          url = "https://www.googleapis.com/books/v1/volumes?q="
+              .. gq .. "&maxResults=8&printType=books" },
+    }
+end
+
+-- Busca candidatas nas 4 fontes (uma requisição por fonte,
+-- timeout curto). Devolve candidatas (dedupe por URL, máx. 12)
+-- e lista de fontes que falharam.
+function EspacoLeituras:search_cover_candidates(book)
+    local getter = KoSummy._http_get or http_get
+    local candidates, seen, failed = {}, {}, {}
+    for _, entry in ipairs(cover_search_urls(book.title,
+                                             book.author)) do
+        local ok, content = pcall(getter, entry.url, 8)
+        local found = {}
+        if ok and type(content) == "string" and content ~= "" then
+            if entry.source == "Google Books" then
+                found = parse_google_books_covers(content)
+            else
+                found = parse_html_cover_candidates(content,
+                                                    entry.source)
+            end
+        end
+        if #found == 0 then
+            failed[#failed + 1] = entry.source
+        end
+        for _, candidate in ipairs(found) do
+            if not seen[candidate.url] and #candidates < 12 then
+                seen[candidate.url] = true
+                candidates[#candidates + 1] = candidate
+            end
+        end
+    end
+    return candidates, failed
+end
+
+function EspacoLeituras:show_cover_search(book, on_done)
+    self:load_data()
+    if not wifi_connected() then
+        show_info("Sem Wi-Fi não consigo buscar capa, divo.\n"
+            .. "Liga o Wi-Fi do Kindle e tenta de novo — ou usa "
+            .. "a capa por link.", 8)
+        return false
+    end
+    show_info("Buscando capa no Skoob, Goodreads, Amazon e "
+        .. "Google Books…")
+    local function attempt()
+        local ok, candidates, failed = pcall(function()
+            return self:search_cover_candidates(book)
+        end)
+        if not ok then
+            show_info("A busca de capa quebrou aqui, divo: "
+                .. tostring(candidates)
+                .. "\nA capa por link continua valendo.", 8)
+            return
+        end
+        if #candidates == 0 then
+            show_text("Buscar capa — " .. as_text(book.title),
+                "Não achei candidata nas fontes boas, divo "
+                .. "(Skoob, Goodreads, Amazon e Google Books "
+                .. "podem bloquear a busca ou não ter essa "
+                .. "edição).\n\nA capa atual continua como está. "
+                .. "Você pode colar o link direto da imagem em "
+                .. "“Capa por link”, que eu baixo e o link "
+                .. "sincroniza pro Constela.")
+            return
+        end
+        local buttons = {}
+        for _, candidate in ipairs(candidates) do
+            local label = candidate.source
+            local detail = trim(as_text(candidate.title))
+            if detail ~= "" then
+                label = label .. " · " .. truncate_text(detail, 42)
+            end
+            local extra = {}
+            if as_text(candidate.publisher) ~= "" then
+                extra[#extra + 1] = candidate.publisher
+            end
+            if as_text(candidate.year) ~= "" then
+                extra[#extra + 1] = candidate.year
+            end
+            if #extra > 0 then
+                label = label .. " (" .. table.concat(extra, ", ")
+                    .. ")"
+            end
+            buttons[#buttons + 1] = { {
+                text = label,
+                callback = function()
+                    self:download_cover(book, candidate.url,
+                        function(downloaded, msg)
+                            show_info(msg, 6)
+                            if on_done then on_done(downloaded) end
+                        end)
+                end,
+            } }
+        end
+        buttons[#buttons + 1] = { {
+            text = "Nenhuma é a minha edição — cancelar",
+            callback = function() end,
+        } }
+        local dialog
+        for _, row in ipairs(buttons) do
+            local original = row[1].callback
+            row[1].callback = function()
+                UIManager:close(dialog)
+                original()
+            end
+        end
+        dialog = ButtonDialog:new{
+            title = "Buscar capa — escolhe a sua edição, divo",
+            buttons = buttons,
+        }
+        UIManager:show(dialog)
+    end
+    if UIManager.scheduleIn then
+        UIManager:scheduleIn(0.3, guarded(attempt))
+    else
+        attempt()
+    end
+    return true
+end
 
 ---------------------------------------------------------------------------
 -- Check-in
@@ -3517,8 +4357,11 @@ end
 -- Livro novo entra como "lendo" (notificação discreta, 1x); livro
 -- existente só associa arquivo e anota progresso; livro já lido
 -- reaberto não duplica nem muda de status sozinho.
-function EspacoLeituras:auto_register_open_book()
-    if not self:auto_register_enabled() then return nil end
+function EspacoLeituras:auto_register_open_book(force)
+    if not force and not self:auto_register_enabled() then
+        return nil
+    end
+    self:load_data()
     local info = self:open_book_info()
     if not info or not info.title then return nil end
     local book = self:match_auto_book(info)
@@ -3624,8 +4467,41 @@ end
 
 function EspacoLeituras:checkin_book(book, info)
     self:load_data()
-    local draft = { emotions = {}, comment = "" }
-    self:checkin_page(book, info or {}, draft)
+    info = info or {}
+    -- Página já digitada no campo (editável): livro aberto usa a
+    -- página atual da contagem estável do KOReader; pela
+    -- biblioteca, o progresso conhecido (reading/check-in).
+    if not as_number(info.page) then
+        local open_info = nil
+        pcall(function() open_info = self:open_book_info() end)
+        local open_book = open_info and self:match_open_book(open_info)
+        if open_book and tostring(open_book.id) == tostring(book.id)
+           and as_number(open_info.page) then
+            info = open_info
+        else
+            local reading = latest_reading(book)
+            local page = reading and as_number(reading.progressPage)
+            if not page and book.checkins then
+                for i = #book.checkins, 1, -1 do
+                    page = as_number(book.checkins[i].page)
+                    if page then break end
+                end
+            end
+            if page then
+                info = {
+                    page = page,
+                    total_pages = (reading
+                        and as_number(reading.progressTotalPages))
+                        or as_number(book.pages),
+                    percent = reading
+                        and as_number(reading.progressPercent) or nil,
+                }
+            end
+        end
+    end
+    local draft = { emotions = {}, comment = "",
+                    page = as_number(info.page) }
+    self:checkin_page(book, info, draft)
 end
 
 function EspacoLeituras:checkin_percent(book, page, info)
@@ -4017,6 +4893,8 @@ function EspacoLeituras:export_changes()
         lastSyncAt = self.data.lastSyncAt,
         tombstones = self.data.tombstones or {},
         conflicts = self.data.conflicts or {},
+        quotes = self.data.quotes or {},
+        goal = self.data.goal,
         changes = self.data.changes,
         -- Pra Summy caçar capa no espaço e devolver o arquivo solto
         -- (Kodrop) pra pasta capas/: livros sem capa de verdade.
@@ -4440,7 +5318,7 @@ function KoSummy:download_cover(book, url, callback)
     local function attempt()
       local ok_attempt, err_attempt = pcall(function()
         local getter = KoSummy._http_get or http_get
-        local content, err = getter(url)
+        local content, err = getter(url, 10)
         if not content then
             done(false, "Não consegui baixar a capa: " .. tostring(err)
                 .. ".\nConfere se o Wi-Fi tá ligado e se o link é da "
@@ -4505,19 +5383,15 @@ function KoSummy:download_cover(book, url, callback)
               .. tostring(err_attempt))
       end
     end
-    -- Tenta ligar o Wi-Fi do jeito do KOReader; se não der, tenta direto.
-    local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
-    if ok_nm and NetworkMgr and NetworkMgr.turnOnWifiAndWaitForConnection
-       and not (NetworkMgr.isConnected and NetworkMgr:isConnected()) then
-        show_info("Ligando o Wi-Fi pra baixar a capa…")
-        local ok_call = pcall(function()
-            NetworkMgr:turnOnWifiAndWaitForConnection(attempt)
-        end)
-        if not ok_call then attempt() end
-    else
-        show_info("Baixando a capa…")
-        attempt()
+    -- Sem conexão confirmada: zero rede, zero espera de Wi-Fi.
+    if not wifi_connected() then
+        done(false, "Sem Wi-Fi não consigo baixar a capa, divo.\n"
+            .. "Liga o Wi-Fi do Kindle e tenta de novo. "
+            .. "A capa atual continua como estava.")
+        return
     end
+    show_info("Baixando a capa…")
+    attempt()
 end
 
 -- Diálogo "Adicionar capa por link" (ficha do livro).
@@ -4858,21 +5732,24 @@ function KoSummy:show_home()
 
         -- Rodapé
         local foot_h = S(52)
-        local foot_w = math.floor((L.cw - 3 * L.gap) / 4)
+        local foot_w = math.floor((L.cw - 4 * L.gap) / 5)
         local pending = self:pending_changes_count()
+        local unread = self:unread_answers_count()
         local foot = HorizontalGroup:new{ align = "center" }
         local foot_items = {
             { "Importar", function() self:import_library() end },
             { "Exportar" .. (pending > 0 and (" (" .. pending .. ")") or ""),
               function() self:export_changes() end },
             { "Sincronizar", function() self:sync_now(true) end },
-            { "Sobre", function() self:show_about() end },
+            { "Citações", function() self:show_quotes() end },
+            { "Sobre" .. (unread > 0 and (" ●" .. unread) or ""),
+              function() self:show_about() end },
         }
         for i, item in ipairs(foot_items) do
             if i > 1 then foot[#foot + 1] = hspan(L.gap) end
             local x = L.margin + (i - 1) * (foot_w + L.gap)
             foot[#foot + 1] = button(scr, x, y, foot_w, foot_h, item[1],
-                                     item[2], { size = 15, soft = true })
+                                     item[2], { size = 14, soft = true })
         end
         group[#group + 1] = fixed(L.cw, foot_h, foot)
 
@@ -4915,6 +5792,19 @@ function KoSummy:show_about()
                     UIManager:close(dialog)
                     self:sync_now(true)
                 end } },
+            { { text = "Citações ✦ (" .. #self:quotes_for() .. ")",
+                callback = function()
+                    UIManager:close(dialog)
+                    self:show_quotes()
+                end } },
+            { { text = "Contexto (Summy)"
+                    .. (self:unread_answers_count() > 0
+                        and (" ● " .. self:unread_answers_count()
+                             .. " resposta(s) nova(s)") or ""),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:show_contexto()
+                end } },
             { { text = "Verificar atualização",
                 callback = function()
                     UIManager:close(dialog)
@@ -4938,12 +5828,26 @@ function KoSummy:show_about()
                         .. "• Importar biblioteca lê o biblioteca.json; "
                         .. "Exportar gera o exportacao.json pra Summy "
                         .. "importar suas alterações no espaço.\n"
+                        .. "• Citações: seleciona um trecho no livro "
+                        .. "e toca em “Salvar citação” — ela "
+                        .. "sincroniza com o Constela.\n"
+                        .. "• Contexto (Summy): seleciona uma "
+                        .. "palavra/trecho (inglês, por exemplo) e "
+                        .. "toca em “Contexto (Summy)”; a pergunta "
+                        .. "vai pelo cofre privado e a fichinha da "
+                        .. "Summy volta na sincronização, sem "
+                        .. "spoiler além do seu ponto. Sem Wi-Fi, "
+                        .. "fica na fila.\n"
+                        .. "• Buscar capa na ficha: candidatas do "
+                        .. "Skoob, Goodreads, Amazon e Google Books "
+                        .. "pra você escolher a edição; o link "
+                        .. "sincroniza e o Constela baixa a mesma.\n"
                         .. "• Sincronizar conversa com o Constela pelo "
                         .. "GitHub: mescla os dois lados sem um apagar "
-                        .. "o outro, capas incluídas (até 20 enviadas "
-                        .. "e 20 baixadas por vez, livro lendo "
-                        .. "primeiro; capa em PNG ou maior que 2 MB "
-                        .. "fica só aqui). Ao abrir com Wi-Fi ele "
+                        .. "o outro (citações e meta incluídas; capa "
+                        .. "viaja pelo link e é baixada aqui, em "
+                        .. "lotes pequenos no sync manual). Ao abrir "
+                        .. "com Wi-Fi ele "
                         .. "tenta sozinho; o botão Sincronizar força "
                         .. "na hora. O token vai num arquivo "
                         .. "kosummy-sync-token.txt mandado pelo Kodrop "
@@ -5543,20 +6447,31 @@ function KoSummy:show_book(book)
         y = y + act_h + L.gap
         group[#group + 1] = vspan(L.gap)
 
-        -- Capa por link
+        -- Buscar capa (fontes boas) + capa por link
         local cover_btn_h = S(46)
         local has_cover = self:has_cover(book)
-        group[#group + 1] = button(scr, L.margin, y, L.cw, cover_btn_h,
+        local cover_btn_w = math.floor((L.cw - L.gap) / 2)
+        local cover_row = HorizontalGroup:new{ align = "center" }
+        local function refresh_ficha(ok)
+            if ok then
+                self:back()
+                self:show_book(book)
+            end
+        end
+        cover_row[#cover_row + 1] = button(scr, L.margin, y,
+            cover_btn_w, cover_btn_h,
+            has_cover and "Buscar outra capa" or "Buscar capa ✦",
+            function() self:show_cover_search(book, refresh_ficha) end,
+            { size = 15, bold = true, soft = true })
+        cover_row[#cover_row + 1] = hspan(L.gap)
+        cover_row[#cover_row + 1] = button(scr,
+            L.margin + cover_btn_w + L.gap, y,
+            cover_btn_w, cover_btn_h,
             has_cover and "Trocar capa por link"
                 or "Adicionar capa por link",
-            function()
-                self:add_cover_by_link(book, function(ok)
-                    if ok then
-                        self:back()
-                        self:show_book(book)
-                    end
-                end)
-            end, { size = 15, soft = true })
+            function() self:add_cover_by_link(book, refresh_ficha) end,
+            { size = 15, soft = true })
+        group[#group + 1] = fixed(L.cw, cover_btn_h, cover_row)
         y = y + cover_btn_h + L.gap
         group[#group + 1] = vspan(L.gap)
 
@@ -5619,7 +6534,7 @@ function KoSummy:show_book(book)
         group[#group + 1] = vspan(L.gap)
 
         local foot_h = S(52)
-        local foot_w = math.floor((L.cw - L.gap) / 2)
+        local foot_w = math.floor((L.cw - 2 * L.gap) / 3)
         local checkins = book.checkins or {}
         local comments = {}
         for _, comment in ipairs(self.data.comments or {}) do
@@ -5634,7 +6549,14 @@ function KoSummy:show_book(book)
             { size = 15, soft = true })
         foot[#foot + 1] = hspan(L.gap)
         foot[#foot + 1] = button(scr, L.margin + foot_w + L.gap, y,
-            foot_w, foot_h, "Conversa com a Summy (" .. #comments .. ")",
+            foot_w, foot_h,
+            "Citações (" .. #self:quotes_for(book.id) .. ")",
+            function() self:show_quotes(book) end,
+            { size = 15, soft = true })
+        foot[#foot + 1] = hspan(L.gap)
+        foot[#foot + 1] = button(scr,
+            L.margin + 2 * (foot_w + L.gap), y,
+            foot_w, foot_h, "Conversa (" .. #comments .. ")",
             function() self:show_comments(book, comments) end,
             { size = 15, soft = true })
         group[#group + 1] = fixed(L.cw, foot_h, foot)
@@ -6341,6 +7263,18 @@ function KoSummy:onDispatcherRegisterActions()
         title = "Check-in KoSummy",
         general = true,
     }) end)
+    pcall(function() Dispatcher:registerAction("kosummy_quote", {
+        category = "none",
+        event = "KoSummyQuote",
+        title = "Citação do trecho selecionado (KoSummy)",
+        general = true,
+    }) end)
+    pcall(function() Dispatcher:registerAction("kosummy_contexto", {
+        category = "none",
+        event = "KoSummyContexto",
+        title = "Contexto da seleção (Summy)",
+        general = true,
+    }) end)
 end
 
 function KoSummy:onKoSummyOpen()
@@ -6360,6 +7294,63 @@ function KoSummy:onKoSummyCheckin()
     end)
     if not ok then show_error(err) end
     return true
+end
+
+function KoSummy:onKoSummyQuote()
+    local ok, err = pcall(function()
+        self:save_quote_from_selection()
+    end)
+    if not ok then show_error(err) end
+    return true
+end
+
+function KoSummy:onKoSummyContexto()
+    local ok, err = pcall(function()
+        self:contexto_from_selection()
+    end)
+    if not ok then show_error(err) end
+    return true
+end
+
+-- Menu de seleção do KOReader: "Salvar citação" e
+-- "Contexto (Summy)" direto no popup do trecho selecionado,
+-- quando a versão do KOReader expõe addToHighlightDialog.
+-- Guardado em pcall: se a API for outra, os caminhos pelo
+-- Dispatcher/Ferramentas continuam valendo.
+function KoSummy:register_highlight_dialog()
+    local highlight = self.ui and self.ui.highlight
+    if not (highlight and highlight.addToHighlightDialog) then
+        return false
+    end
+    local function selected_text_of(this)
+        local selected = this and this.selected_text
+        if type(selected) == "table" then return selected.text end
+        if type(selected) == "string" then return selected end
+        return nil
+    end
+    local ok = pcall(function()
+        highlight:addToHighlightDialog("kosummy_quote",
+            function(this)
+                return {
+                    text = "Salvar citação ✦",
+                    callback = guarded(function()
+                        self:save_quote_from_selection(
+                            selected_text_of(this))
+                    end),
+                }
+            end)
+        highlight:addToHighlightDialog("kosummy_contexto",
+            function(this)
+                return {
+                    text = "Contexto (Summy)",
+                    callback = guarded(function()
+                        self:contexto_from_selection(
+                            selected_text_of(this))
+                    end),
+                }
+            end)
+    end)
+    return ok
 end
 
 -- Hooks de leitura do registro automático. Todos blindados: erro
@@ -6427,6 +7418,7 @@ end
 
 function KoSummy:init()
     pcall(function() self:onDispatcherRegisterActions() end)
+    pcall(function() self:register_highlight_dialog() end)
     -- Auto-atualização via Kodrop: checa logo após iniciar, sem
     -- travar a abertura. Só pergunta se houver versão maior.
     pcall(function()
@@ -6446,7 +7438,22 @@ function KoSummy:addToMainMenu(menu_items)
     menu_items.kosummy = {
         text = "KoSummy",
         sorting_hint = "tools",
-        callback = guarded(function() self:show_home() end),
+        sub_item_table = {
+            { text = "Abrir KoSummy",
+              callback = guarded(function() self:show_home() end) },
+            { text = "Citação do trecho selecionado",
+              callback = guarded(function()
+                  self:save_quote_from_selection()
+              end) },
+            { text = "Contexto da seleção (Summy)",
+              callback = guarded(function()
+                  self:contexto_from_selection()
+              end) },
+            { text = "Citações",
+              callback = guarded(function() self:show_quotes() end) },
+            { text = "Contexto: respostas da Summy",
+              callback = guarded(function() self:show_contexto() end) },
+        },
     }
 end
 
@@ -6534,11 +7541,17 @@ KoSummy._internals = {
     token_search_dirs = token_search_dirs,
     sync_url = SYNC_URL,
     fnv1a_hex = fnv1a_hex,
-    cover_sync_url = cover_sync_url,
     valid_cover_sync = valid_cover_sync,
     pick_cover_sync = pick_cover_sync,
-    sync_covers = sync_covers,
-    cover_sync_limit = COVER_SYNC_LIMIT,
+    download_cover_urls = download_cover_urls,
+    cover_url_limit = COVER_URL_LIMIT,
+    merge_goal = merge_goal,
+    merge_perguntas = merge_perguntas,
+    perguntas_url = PERGUNTAS_URL,
+    parse_google_books_covers = parse_google_books_covers,
+    parse_html_cover_candidates = parse_html_cover_candidates,
+    cover_search_urls = cover_search_urls,
+    wifi_connected = wifi_connected,
 }
 
 return KoSummy

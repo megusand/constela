@@ -1,1 +1,6 @@
-{"mainUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/main.lua", "metaUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/_meta.lua", "notes": "Correção urgente: a sincronização automática ao abrir não mexe mais em capas (só dados), pra nunca travar a tela. Capas sincronizam no botão Sincronizar, em lotes pequenos de 5 enviadas e 5 baixadas por vez — o resto vai nas próximas.", "version": "2.6.1"}
+{
+  "version": "2.7.0",
+  "notes": "Atualização grande: Contexto (Summy) estilo X-Ray — seleciona palavra/trecho e a Summy responde pelo cofre; citações do trecho selecionado sincronizando com o Constela; Buscar capa no Skoob/Goodreads/Amazon/Google Books (capa viaja pelo link, sem arquivo pesado no cofre); check-in já vem com a página digitada; e a correção de nunca travar sem Wi-Fi.",
+  "mainUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/main.lua",
+  "metaUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/_meta.lua"
+}
