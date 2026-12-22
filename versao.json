@@ -1,6 +1,6 @@
 {
-  "versionCode": 6,
-  "versionName": "0.2.3",
+  "versionCode": 7,
+  "versionName": "0.3.0",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Correção urgente: dados agora salvos em arquivo no aparelho (não somem ao atualizar). Reimporte seu backup uma vez."
+  "notes": "Novidade: Roleta da TBR! Não sabe o que ler? Gira a roleta na tela Quero ler e deixa as estrelas decidirem."
 }
