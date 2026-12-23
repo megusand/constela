@@ -1,6 +1,6 @@
 {
-  "versionCode": 26,
-  "versionName": "0.10.4",
+  "versionCode": 27,
+  "versionName": "0.10.5",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "A busca profunda do Skoob parou de voltar vazia dizendo ok. Cada leitura agora fica amarrada ao livro certo, espera a página assentar de verdade e relê com calma antes de concluir que não há nada, sem leitura atrasada caindo no livro seguinte. O leitor procura mais fundo, no JSON embutido e nos rótulos em português da página, e o log conta livro a livro o que achou e o que não achou, sem guardar texto de resenha. No fim, um resumo honesto diz quantas resenhas, datas e favoritos vieram e quantos voltaram vazios. Se a sessão do Skoob cair no meio, a busca pausa e avisa em vez de visitar página de login."
+  "notes": "A busca profunda do Skoob mudou de motor: nada de janela escondida renderizando livro por livro com o app aberto. Agora ela busca a pagina de cada livro direto, com a sua sessao ja logada, em segundo plano de verdade, com aviso de progresso nas notificacoes. Pode minimizar o app ou apagar a tela que ela continua, e da pra pausar ou cancelar pela notificacao. Ficou bem mais rapida, com algumas buscas ao mesmo tempo e nova tentativa quando a rede falha. Se a sessao cair, ela pausa e avisa. No fim, o resumo honesto continua dizendo quantas resenhas, datas e favoritos vieram."
 }
