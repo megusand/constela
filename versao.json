@@ -1,6 +1,6 @@
 {
-  "versionCode": 10,
-  "versionName": "0.6.0",
+  "versionCode": 11,
+  "versionName": "0.7.0",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Atualização grande: citações favoritas com página, meta de leitura com celebração, retrospectiva do ano compartilhável, diário de leitura com sequência, comparar biblioteca com amigo, widget na tela inicial e botão Buscar capa (Skoob, Goodreads, Amazon e Google Books). A capa agora viaja pelo link, sem arquivo pesado no cofre."
+  "notes": "Redesign completo: visual novo de app de verdade, com modo claro e noturno (em Mais → Aparência, ou seguindo o tema do celular), cards grandes, navegação inferior flutuante e telas reorganizadas. Todas as funções continuam: biblioteca, constelação, citações, meta, retrospectiva, diário, comparar, roleta, Buscar capa e sincronização. Seus dados ficam intactos."
 }
