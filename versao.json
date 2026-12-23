@@ -1,6 +1,1 @@
-{
-  "versionCode": 30,
-  "versionName": "0.10.8",
-  "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "A busca profunda mudou pro caminho que funciona: a janela do Skoob aberta aqui na tela, livro por livro, pagina por pagina, igual a coleta da estante. Voce acompanha com capa e titulo do livro atual, contadores do que ja foi achado, resenhas, datas e favoritos, e estimativa de tempo restante. O ritmo e adaptativo: assim que o conteudo seu aparece na pagina, ele le e avanca, sem espera de cerimonia. Da pra pausar, fechar a janela e continuar depois sem perder nada. No fim, o resumo honesto de sempre."
-}
+{"apkB64Url":"https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64","notes":"A busca profunda visivel aprendeu os enderecos de verdade da pagina de cada livro no Skoob. O endereco montado pelo numero da capa caia numa pagina de erro, entao agora ela tenta caminho por caminho ate um abrir o livro de verdade, com o titulo dele na pagina, e guarda o caminho que funcionou pra nao repetir o erro. So pausa se nenhum caminho abrir. O log conta cada caminho tentado, com o titulo da pagina e o tamanho do texto. Pausado nao diz mais que esta calculando o tempo.","versionCode":31,"versionName":"0.10.9"}
