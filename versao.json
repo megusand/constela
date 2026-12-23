@@ -1,6 +1,6 @@
 {
-  "versionCode": 14,
-  "versionName": "0.8.1",
+  "versionCode": 15,
+  "versionName": "0.8.2",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Importador do Skoob corrigido pro formato real do perfil (skoob.com.br/profile/4072670-seunome, ou só 4072670-seunome colado). Novo em Mais → Zona de perigo: excluir meus dados deste aparelho, com confirmações em etapas e opção de fazer backup antes pra restaurar depois. Seus dados ficam intactos até você confirmar."
+  "notes": "Filtros de verdade na Biblioteca: botão Filtrar com status, só hits/chorume, gênero, idioma, ano de leitura, com/sem resenha, com/sem capa e ordenação, com chips dos filtros ativos. E a correção do importador: ele nunca mais importa a logo do site como livro. Agora só aceita livro de verdade (link da página do livro ou card com título e autor), testa todas as rotas da estante e, se o Skoob/Maratona não mostrar a estante publicamente, avisa e orienta o CSV em vez de importar lixo. Seus dados ficam intactos."
 }
