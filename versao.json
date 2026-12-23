@@ -1,6 +1,6 @@
 {
-  "versionCode": 19,
-  "versionName": "0.9.3",
+  "versionCode": 20,
+  "versionName": "0.9.4",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "O importador ficou mais esperto: se você não estiver na estante, ele procura sua estante de lidos sozinho, rola a página pra carregar mais livros e só desiste depois de tentar. A verificação por e-mail pode ou não ser pedida, a instrução agora deixa isso claro. E chegou o Diagnóstico em Mais: registro local do que deu certo e do que falhou, sem senha e sem token, com botão pra baixar o log e mandar pra Summy. Seus dados ficam intactos."
+  "notes": "O importador do Skoob aprendeu com o teste real: foto de perfil não entra mais como livro, o título vem sem o prefixo Capa do livro, o autor só entra quando é autor de verdade e a leitura pagina até o fim da estante, com progresso. Seus dados ficam intactos."
 }
