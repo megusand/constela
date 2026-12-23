@@ -1,6 +1,6 @@
 {
-  "versionCode": 13,
-  "versionName": "0.8.0",
+  "versionCode": 14,
+  "versionName": "0.8.1",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Biblioteca corrigida (não vaza mais da tela e os botões de baixo voltaram), importador novo: traz sua estante de lidos do Skoob ou do Maratona pelo link do perfil público, ou por arquivo CSV, com prévia antes de importar e sem duplicar. Perfil com foto da galeria e bio, no Início e no Mais. Seus dados ficam intactos."
+  "notes": "Importador do Skoob corrigido pro formato real do perfil (skoob.com.br/profile/4072670-seunome, ou só 4072670-seunome colado). Novo em Mais → Zona de perigo: excluir meus dados deste aparelho, com confirmações em etapas e opção de fazer backup antes pra restaurar depois. Seus dados ficam intactos até você confirmar."
 }
