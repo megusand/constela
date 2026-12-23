@@ -1,6 +1,6 @@
 {
-  "versionCode": 22,
-  "versionName": "0.10.0",
+  "versionCode": 23,
+  "versionName": "0.10.1",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Maratona agora entra pelo CSV, com instruções passo a passo: exportar em Outro aplicativo (arquivo Goodreads) preenchendo Favoritado 5, Adorei 4, Gostei 3, Neutro 2 e Não foi pra mim 1. Nota 5 vira hit, nota 1 vira chorume, o resto sem selo e sem estrela. Backup e log ganharam botão de salvar direto no celular, em Downloads, além de compartilhar. E depois de importar do Skoob, uma segunda etapa opcional busca resenha, datas e favorito livro por livro em segundo plano, com barrinha de progresso, pausa e retomada, sem travar o app."
+  "notes": "A busca profunda do Skoob agora aparece de verdade depois de importar, registra sua escolha no log e ganhou porta permanente em Mais, Completar livros do Skoob, pra começar ou retomar quando quiser. Se o motor não conseguir começar, o app avisa em vez de ficar em silêncio. E chegou o botão de buscar todas as capas que faltam de uma vez, em Mais e na Biblioteca: fila em segundo plano com barrinha, pausa e cancelamento, ritmo calmo, só aceitando capa com título e autor batendo. Na dúvida ela pula e te mostra a lista no fim pra resolver na mão, sem chutar edição."
 }
