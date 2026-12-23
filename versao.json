@@ -1,6 +1,6 @@
 {
-  "versionCode": 24,
-  "versionName": "0.10.2",
+  "versionCode": 25,
+  "versionName": "0.10.3",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Consertei o loop do Completar livros do Skoob: quem importou a estante antes agora reimporta uma vez e os livros que já estão aqui ganham o endereço do Skoob e o que faltava, capa, páginas, autor, data, resenha e selo, só preenchendo campo vazio e sem duplicar nada. A prévia mostra quantos serão completados e, ao confirmar, a busca profunda é oferecida de novo. E as estrelas que você deu no Skoob e a nota de 1 a 5 do Maratona agora ficam guardadas escondidas no livro, sem aparecer em tela nenhuma: o Constela continua sem nota e sem estrela, quem avalia é a constelação. É só um dado guardado pra um dia, se o app precisar."
+  "notes": "Consertei de verdade o Completar livros do Skoob: o endereço de cada livro agora é capturado em todos os caminhos da coleta, inclusive pelo código que a própria capa carrega, então reimportar a estante completa os livros que já estão aqui e a busca de resenha, datas e favorito destrava. A prévia avisa com honestidade se algum livro vier sem endereço, e o log registra quantos vieram com endereço pra gente nunca mais adivinhar."
 }
