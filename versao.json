@@ -1,6 +1,6 @@
 {
-  "versionCode": 20,
-  "versionName": "0.9.4",
+  "versionCode": 21,
+  "versionName": "0.9.5",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "O importador do Skoob aprendeu com o teste real: foto de perfil não entra mais como livro, o título vem sem o prefixo Capa do livro, o autor só entra quando é autor de verdade e a leitura pagina até o fim da estante, com progresso. Seus dados ficam intactos."
+  "notes": "O leitor de estante agora trabalha sem pressa: espera a página assentar, relê com calma e mostra em que página está, pra não parar nos primeiros 30 livros. O autor vem junto, descolado da editora. E excluir dados mantendo o token não traz mais a biblioteca de volta sozinho: a sincronização automática fica pausada até você confirmar no Sincronizar agora."
 }
