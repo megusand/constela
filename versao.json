@@ -1,6 +1,6 @@
 {
-  "versionCode": 11,
-  "versionName": "0.7.0",
+  "versionCode": 13,
+  "versionName": "0.8.0",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Redesign completo: visual novo de app de verdade, com modo claro e noturno (em Mais → Aparência, ou seguindo o tema do celular), cards grandes, navegação inferior flutuante e telas reorganizadas. Todas as funções continuam: biblioteca, constelação, citações, meta, retrospectiva, diário, comparar, roleta, Buscar capa e sincronização. Seus dados ficam intactos."
+  "notes": "Biblioteca corrigida (não vaza mais da tela e os botões de baixo voltaram), importador novo: traz sua estante de lidos do Skoob ou do Maratona pelo link do perfil público, ou por arquivo CSV, com prévia antes de importar e sem duplicar. Perfil com foto da galeria e bio, no Início e no Mais. Seus dados ficam intactos."
 }
