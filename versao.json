@@ -1,6 +1,6 @@
 {
-  "versionCode": 28,
-  "versionName": "0.10.6",
+  "versionCode": 29,
+  "versionName": "0.10.7",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "A busca profunda parou de confundir bloqueio com login. Quando o Skoob barra a busca achando que e robo, ela agora tenta de novo com calma e, se insistir, pausa avisando que nao e login, sem pedir pra logar de novo a toa. A busca tambem ganhou cara de navegador de verdade: mesmo nome de navegador da janela de login, idioma portugues, vindo da sua estante e com todos os cookies da sessao. Parede de login de verdade continua pausando e avisando, como antes."
+  "notes": "A busca profunda mudou de caminho de verdade. O Skoob levantava a barreira anti robo dele contra a busca direta, mesmo com cara de navegador. Agora cada pagina de livro e buscada de dentro da propria janela logada do Skoob no app, a mesma que coleta sua estante, aproveitando sua sessao ja reconhecida, sem navegar pagina a pagina. Continua em segundo plano com notificacao, pausar e cancelar, e o resumo honesto no fim. Se a barreira aparecer mesmo assim, ela pausa dizendo a verdade e o log mostra o que aconteceu."
 }
