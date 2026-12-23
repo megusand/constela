@@ -1,6 +1,6 @@
 {
-  "versionCode": 25,
-  "versionName": "0.10.3",
+  "versionCode": 26,
+  "versionName": "0.10.4",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Consertei de verdade o Completar livros do Skoob: o endereço de cada livro agora é capturado em todos os caminhos da coleta, inclusive pelo código que a própria capa carrega, então reimportar a estante completa os livros que já estão aqui e a busca de resenha, datas e favorito destrava. A prévia avisa com honestidade se algum livro vier sem endereço, e o log registra quantos vieram com endereço pra gente nunca mais adivinhar."
+  "notes": "A busca profunda do Skoob parou de voltar vazia dizendo ok. Cada leitura agora fica amarrada ao livro certo, espera a página assentar de verdade e relê com calma antes de concluir que não há nada, sem leitura atrasada caindo no livro seguinte. O leitor procura mais fundo, no JSON embutido e nos rótulos em português da página, e o log conta livro a livro o que achou e o que não achou, sem guardar texto de resenha. No fim, um resumo honesto diz quantas resenhas, datas e favoritos vieram e quantos voltaram vazios. Se a sessão do Skoob cair no meio, a busca pausa e avisa em vez de visitar página de login."
 }
