@@ -1,6 +1,6 @@
 {
-  "versionCode": 29,
-  "versionName": "0.10.7",
+  "versionCode": 30,
+  "versionName": "0.10.8",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "A busca profunda mudou de caminho de verdade. O Skoob levantava a barreira anti robo dele contra a busca direta, mesmo com cara de navegador. Agora cada pagina de livro e buscada de dentro da propria janela logada do Skoob no app, a mesma que coleta sua estante, aproveitando sua sessao ja reconhecida, sem navegar pagina a pagina. Continua em segundo plano com notificacao, pausar e cancelar, e o resumo honesto no fim. Se a barreira aparecer mesmo assim, ela pausa dizendo a verdade e o log mostra o que aconteceu."
+  "notes": "A busca profunda mudou pro caminho que funciona: a janela do Skoob aberta aqui na tela, livro por livro, pagina por pagina, igual a coleta da estante. Voce acompanha com capa e titulo do livro atual, contadores do que ja foi achado, resenhas, datas e favoritos, e estimativa de tempo restante. O ritmo e adaptativo: assim que o conteudo seu aparece na pagina, ele le e avanca, sem espera de cerimonia. Da pra pausar, fechar a janela e continuar depois sem perder nada. No fim, o resumo honesto de sempre."
 }
