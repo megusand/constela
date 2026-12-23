@@ -1,6 +1,6 @@
 {
-  "versionCode": 16,
-  "versionName": "0.9.0",
+  "versionCode": 17,
+  "versionName": "0.9.1",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "Importar do Skoob e do Maratona entrando no site oficial aqui dentro do Constela: faça login lá (o Constela nunca vê sua senha), abra sua estante de lidos e toque em Ler minha estante. Ele lê os livros página a página e mostra a prévia antes de importar. Link público e CSV continuam disponíveis. Seus dados ficam intactos."
+  "notes": "Importar do Skoob e do Maratona ficou mais fácil de entender: ao tocar em Entrar, um passo a passo explica tudo, incluindo a verificação por e-mail. Se o site pedir verificação, copie o link do e-mail e cole no campo novo da janela de importação, assim ele libera a sessão aqui dentro. Também tirei os travessões dos textos do app. Seus dados ficam intactos."
 }
