@@ -1,6 +1,6 @@
 {
-  "versionCode": 21,
-  "versionName": "0.9.5",
+  "versionCode": 22,
+  "versionName": "0.10.0",
   "apkB64Url": "https://raw.githubusercontent.com/megusand/constela/main/constela.apk.b64",
-  "notes": "O leitor de estante agora trabalha sem pressa: espera a página assentar, relê com calma e mostra em que página está, pra não parar nos primeiros 30 livros. O autor vem junto, descolado da editora. E excluir dados mantendo o token não traz mais a biblioteca de volta sozinho: a sincronização automática fica pausada até você confirmar no Sincronizar agora."
+  "notes": "Maratona agora entra pelo CSV, com instruções passo a passo: exportar em Outro aplicativo (arquivo Goodreads) preenchendo Favoritado 5, Adorei 4, Gostei 3, Neutro 2 e Não foi pra mim 1. Nota 5 vira hit, nota 1 vira chorume, o resto sem selo e sem estrela. Backup e log ganharam botão de salvar direto no celular, em Downloads, além de compartilhar. E depois de importar do Skoob, uma segunda etapa opcional busca resenha, datas e favorito livro por livro em segundo plano, com barrinha de progresso, pausa e retomada, sem travar o app."
 }
