@@ -1,6 +1,6 @@
 {
-  "version": "2.8.0",
-  "notes": "Pacote grande: paginas verdadeiras do arquivo/cadastro com check-in e progresso convertidos por proporcao da pagina do leitor; Contexto na janela do dicionario (toque: contexto geral, segurar: pergunta curta opcional); aba propria do KoSummy no topo do leitor; serie e volume, varios autores, estantes ocultas e nota oculta preservados na sincronizacao com o Constela, sem exibir nota.",
+  "version": "2.9.0",
+  "notes": "Aviso discreto quando a Summy responde no Contexto (ao sincronizar, ao abrir o livro ou ao voltar pro Kindle, uma vez por resposta, sem interromper a leitura); escaneador de ingles local, sem chave paga: marca palavras fora do basico e estruturas gramaticais do livro aberto pra tocar e aprender, com aprendizado progressivo (aprendido some das proximas varreduras, teto de marcas cai e estruturas avancadas entram conforme o nivel sobe), sublinhado no texto quando a versao do KOReader expoe busca e anotacao, lista clicavel sempre.",
   "mainUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/main.lua",
   "metaUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/_meta.lua"
 }

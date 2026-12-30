@@ -4,8 +4,11 @@ KoSummy: a biblioteca pessoal do Gus dentro do KOReader.
 Capas, biblioteca em grade, resenhas, constelação de emoções,
 check-ins guiados, citações do trecho selecionado, Contexto
 (estilo X-Ray, respondido pela Summy via GitHub, tambem na
-janela do dicionario), aba propria no leitor, paginas
+janela do dicionario, com aviso discreto quando a resposta
+chega), aba propria no leitor, paginas
 verdadeiras do arquivo/cadastro com conversao por proporcao,
+escaneador de ingles local (palavras e estruturas marcadas
+pra tocar e aprender, com aprendizado progressivo),
 estatisticas,
 registro automático ao ler, sincronização bidirecional com o
 Constela (GitHub, mescla sem um apagar o outro; capa viaja pelo
@@ -51,7 +54,7 @@ local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Screen = Device.screen
 
-local PLUGIN_VERSION = "2.8.0"
+local PLUGIN_VERSION = "2.9.0"
 local SCHEMA_VERSION = 1
 
 ---------------------------------------------------------------------------
@@ -185,6 +188,7 @@ do
             "kosummy_tab_open", "kosummy_tab_checkin",
             "kosummy_tab_contexto", "kosummy_tab_quote",
             "kosummy_tab_quotes", "kosummy_tab_answers",
+            "kosummy_tab_ingles",
         }
         local buttons = order["KOMenu:menu_buttons"]
         if type(buttons) == "table" then
@@ -939,7 +943,12 @@ local function empty_data()
         -- Contexto (Summy): fila local de perguntas ainda não
         -- confirmadas no repo, todas as conhecidas e as lidas.
         -- Só do Kindle: nunca entra no biblioteca-sync.json.
-        perguntas = { fila = {}, respostas = {}, lidas = {} },
+        perguntas = { fila = {}, respostas = {}, lidas = {},
+                      notificadas = {} },
+        -- Escaneador de ingles: aprendizado so do Kindle,
+        -- nunca entra no biblioteca-sync.json.
+        ingles = { palavras = {}, estruturas = {},
+                   escaneados = {} },
         comments = {},
         manualDays = {},
         changes = { checkins = {}, readingUpdates = {}, newBooks = {},
@@ -1016,6 +1025,19 @@ local function sanitize_data(data)
     data.perguntas.respostas = only_tables(data.perguntas.respostas)
     if type(data.perguntas.lidas) ~= "table" then
         data.perguntas.lidas = {}
+    end
+    if type(data.perguntas.notificadas) ~= "table" then
+        data.perguntas.notificadas = {}
+    end
+    if type(data.ingles) ~= "table" then data.ingles = {} end
+    if type(data.ingles.palavras) ~= "table" then
+        data.ingles.palavras = {}
+    end
+    if type(data.ingles.estruturas) ~= "table" then
+        data.ingles.estruturas = {}
+    end
+    if type(data.ingles.escaneados) ~= "table" then
+        data.ingles.escaneados = {}
     end
     data.comments = only_tables(data.comments)
     data.tombstones = only_tables(data.tombstones)
@@ -3452,6 +3474,9 @@ local function perguntas_state(self)
     if type(state.fila) ~= "table" then state.fila = {} end
     if type(state.respostas) ~= "table" then state.respostas = {} end
     if type(state.lidas) ~= "table" then state.lidas = {} end
+    if type(state.notificadas) ~= "table" then
+        state.notificadas = {}
+    end
     return state
 end
 
@@ -3613,6 +3638,9 @@ function EspacoLeituras:sync_perguntas()
             state.respostas = merged
             state.fila = {}
             self:save_data()
+            if new_answers > 0 then
+                pcall(function() self:notify_new_answers() end)
+            end
             return { sent = sent, new_answers = new_answers,
                      pending = pending }
         end
@@ -3631,6 +3659,60 @@ function EspacoLeituras:unread_answers_count()
         end
     end
     return count
+end
+
+-- Aviso discreto de resposta nova do Contexto (v2.9.0, pedido
+-- do Gus em 30/12/2026): ele volta a ler e nao sabe quando a
+-- Summy respondeu, e nao quer interromper a leitura pra olhar
+-- toda hora. O plugin nao fica sondando: o aviso aparece quando
+-- a resposta chega numa sincronizacao ou ao voltar (abrir o
+-- livro, acordar o Kindle, abrir o KoSummy), uma vez por
+-- resposta. Toast do KOReader (Notification) quando existir,
+-- senao InfoMessage curta. Nunca modal, nunca bloqueia.
+local function show_discreet_notice(text)
+    local ok = pcall(function()
+        local Notification = require("ui/widget/notification")
+        UIManager:show(Notification:new{ text = text, timeout = 4 })
+    end)
+    if not ok then
+        pcall(function()
+            UIManager:show(InfoMessage:new{
+                text = text, timeout = 4 })
+        end)
+    end
+end
+
+function EspacoLeituras:notify_new_answers()
+    local state = perguntas_state(self)
+    local fresh = {}
+    for _, pergunta in ipairs(state.respostas) do
+        local id = tostring(pergunta.id)
+        if pergunta.status == "respondida"
+           and not state.lidas[id]
+           and not state.notificadas[id] then
+            fresh[#fresh + 1] = pergunta
+        end
+    end
+    if #fresh == 0 then return 0 end
+    for _, pergunta in ipairs(fresh) do
+        state.notificadas[tostring(pergunta.id)] = true
+    end
+    self:save_data()
+    local first = fresh[1]
+    local label = trim(as_text(first.palavra))
+    if label == "" then
+        label = truncate_text(
+            as_text(first.trecho):gsub("%s+", " "), 40)
+    end
+    local text = "Summy respondeu no Contexto ✦"
+    if #fresh > 1 then
+        text = text .. " " .. #fresh .. " respostas novas."
+    elseif label ~= "" then
+        text = text .. " “" .. label .. "”"
+    end
+    text = text .. " Quando quiser: KoSummy, Contexto."
+    show_discreet_notice(text)
+    return #fresh
 end
 
 -- Cria a pergunta, guarda na fila e tenta enviar na hora (com
@@ -3887,6 +3969,630 @@ function EspacoLeituras:show_contexto()
     }
     UIManager:show(menu)
 end
+
+
+---------------------------------------------------------------------------
+-- Escaneador de inglês (v2.9.0, ideia grande do Gus aprovada em
+-- 30/12/2026): escaneia o texto em inglês do livro aberto e
+-- marca palavras fora do básico e estruturas gramaticais pra
+-- tocar e aprender, com aprendizado progressivo. Tudo LOCAL, por
+-- regras, sem chave de API paga e sem rede: palavra/estrutura
+-- marcada como "já sei" (ou vista 3 vezes) some das próximas
+-- varreduras, o teto de marcas por varredura caí conforme ele
+-- aprende e estruturas mais avançadas entram. O sublinhado real
+-- no texto depende da API de anotação/busca da versão do
+-- KOReader (tentado em pcall, com a explicação na nota); a lista
+-- clicavel de marcas funciona sempre que houver texto legivel.
+-- Aprendizado fica só no Kindle (data.ingles), fora do sync.
+---------------------------------------------------------------------------
+
+local EN_BASIC = {}
+for word in ("the of and a an in is it you that he she was for on are as with his her they i at be this have from or one had by word but not what all were we when your can said there use each which their if will other about out many then them these so some would make like him into time has look two more write go see number no way could people my than first water been call who oil its now find long down day did get come made may part over new sound take only little work know place year live me back give most very after thing our just name good sentence man think say great where help through much before line right too mean old any same tell boy follow came want show also around form three small set put end does another large must big even such because turn here why ask went men read need land different home us move try kind hand picture again change off play spell air away animal house point page letter mother answer found study still learn should world high every near add food between own below country plant last school father keep tree never start city earth eye light thought head under story saw left few while along might close something seem next hard open example begin life always those both paper together got group often run do did done go went gone see saw seen come came take took taken get got give gave given make made know knew known think thought feel felt leave left put bring brought begin began keep kept hold held write wrote written stand stood hear heard let mean meant set meet met run pay paid sit sat speak spoke lie lay lead led read grow grew lose lost fall fell send sent build built understand understood draw drew break broke spend spent cut rise rose drive drove buy bought wear wore choose chose eat ate become became add show showed try tried ask work worked call called first last long great little own other old right big high different small large next early young important few public bad same able love hate want need like look looking looked watch watched wait waited hope hoped wish wished remember forgot forget believe believed happen happened talk talked walk walked stop stopped start started open opened close closed move moved live lived die died kill killed help helped play played turn turned follow followed change changed seem seemed talk set brought happen write sit stand lose pay meet include continue learn change lead understand watch follow stop create speak allow add spend grow open walk win teach offer remember consider appear buy wait serve die send expect build stay fall cut reach kill remain suggest raise pass sell require report decide pull return explain hope develop carry break receive agree support hit produce base cover catch draw choose cause point listen realize place close talk produce eat cover catch draw choose cause listen realize simply finally recently suddenly probably actually basically literally seriously honestly clearly obviously exactly especially usually generally normally finally already still yet just even also really very quite rather pretty almost nearly mostly mainly hardly barely scarcely") :gmatch("%S+") do
+    EN_BASIC[word] = true
+end
+
+local EN_PARTICIPLES = {}
+for word in ("been done gone seen taken given made known thought felt left brought begun kept held written stood heard meant met paid sat spoken lain led read grown lost fallen sent built understood drawn broken spent cut risen driven bought worn chosen eaten become shown tried asked worked called loved wanted needed looked watched waited hoped wished remembered forgotten believed happened talked walked stopped started opened closed moved lived died helped played turned followed changed seemed included continued learned allowed offered considered appeared waited served expected stayed reached remained suggested raised passed sold required reported decided pulled returned explained developed carried received agreed supported produced covered caught caused listened realized injected injected") :gmatch("%S+") do
+    EN_PARTICIPLES[word] = true
+end
+local function en_is_participle(word)
+    return EN_PARTICIPLES[word] or word:match("ed$") ~= nil
+end
+
+-- Estruturas: id, nível (1 básico, 2 médio, 3 avançado), nome,
+-- explicação curta em portugues e padrao sobre o texto minusculo
+-- com espacos. Padrao devolve o trecho casado.
+local EN_STRUCTURES = {
+    { id = "present_continuous", level = 1,
+      name = "Present continuous",
+      explain = "am/is/are + verbo com ing: ação acontecendo agora ou em volta do momento da cena. Ex.: she is reading, ela está lendo.",
+      check = function(words, i)
+          local be = { am = true, is = true, are = true }
+          if be[words[i]] and words[i + 1]
+             and words[i + 1]:match("ing$") then
+              return i + 1
+          end
+          return nil
+      end },
+    { id = "past_continuous", level = 1,
+      name = "Past continuous",
+      explain = "was/were + verbo com ing: ação em andamento no passado, muitas vezes interrompida por outra. Ex.: I was sleeping when he called.",
+      check = function(words, i)
+          if (words[i] == "was" or words[i] == "were")
+             and words[i + 1]
+             and words[i + 1]:match("ing$") then
+              return i + 1
+          end
+          return nil
+      end },
+    { id = "going_to", level = 1,
+      name = "Going to (futuro)",
+      explain = "be going to + verbo: plano ou previsão de futuro. Ex.: we are going to leave, nós vamos sair.",
+      check = function(words, i)
+          local be = { am = true, is = true, are = true,
+                       was = true, were = true }
+          if be[words[i]] and words[i + 1] == "going"
+             and words[i + 2] == "to" and words[i + 3] then
+              return i + 3
+          end
+          return nil
+      end },
+    { id = "comparative", level = 1,
+      name = "Comparativo com than",
+      explain = "more + adjetivo + than, ou adjetivo com er + than: comparação entre duas coisas. Ex.: bigger than, maior que.",
+      check = function(words, i)
+          if words[i] == "more" and words[i + 1]
+             and words[i + 2] == "than" then
+              return i + 2
+          end
+          if words[i] and words[i]:match("er$")
+             and words[i + 1] == "than" and #words[i] > 4 then
+              return i + 1
+          end
+          return nil
+      end },
+    { id = "used_to", level = 2,
+      name = "Used to",
+      explain = "used to + verbo: hábito ou estado do passado que não vale mais. Ex.: I used to live here, eu morava aqui.",
+      check = function(words, i)
+          if words[i] == "used" and words[i + 1] == "to"
+             and words[i + 2] then
+              return i + 2
+          end
+          return nil
+      end },
+    { id = "present_perfect", level = 2,
+      name = "Present perfect",
+      explain = "have/has + particípio: passado ligado ao presente, sem hora marcada. Ex.: I have seen it, eu já vi isso. Com ever, never, already e just aparece muito.",
+      check = function(words, i)
+          if words[i] ~= "have" and words[i] ~= "has" then
+              return nil
+          end
+          local j = i + 1
+          if words[j] and EN_BASIC[words[j]]
+             and (words[j] == "already" or words[j] == "just"
+                  or words[j] == "never" or words[j] == "ever"
+                  or words[j] == "not") then
+              j = j + 1
+          end
+          if words[j] and en_is_participle(words[j]) then
+              return j
+          end
+          return nil
+      end },
+    { id = "passive", level = 2,
+      name = "Voz passiva",
+      explain = "be + particípio: quem sofre a ação vem primeiro, quem faz pode nem aparecer. Ex.: it was made by hand, foi feito à mão.",
+      check = function(words, i)
+          local be = { am = true, is = true, are = true,
+                       was = true, were = true, be = true,
+                       been = true, being = true }
+          if not be[words[i]] then return nil end
+          local j = i + 1
+          if words[j] and words[j]:match("ly$") then j = j + 1 end
+          if words[j] and en_is_participle(words[j])
+             and not words[j]:match("ing$") then
+              return j
+          end
+          return nil
+      end },
+    { id = "gerund_prep", level = 2,
+      name = "Gerúndio depois de preposição",
+      explain = "preposição + verbo com ing: depois de in, on, of, for, without e afins, o verbo vira ing. Ex.: without saying, sem dizer.",
+      check = function(words, i)
+          local prep = { ["in"] = true, on = true, of = true,
+              ["for"] = true, without = true, before = true,
+              after = true, by = true, about = true }
+          if prep[words[i]] and words[i + 1]
+             and words[i + 1]:match("ing$")
+             and #words[i + 1] > 4 then
+              return i + 1
+          end
+          return nil
+      end },
+    { id = "phrasal", level = 2,
+      name = "Phrasal verb",
+      explain = "verbo + particula (up, out, off, on) muda o sentido do verbo sozinho. Vale aprender o conjunto, não palavra por palavra.",
+      check = function(words, i)
+          local verbs = { give = true, take = true, put = true,
+              get = true, look = true, turn = true, bring = true,
+              come = true, go = true, pick = true, set = true,
+              run = true, ["break"] = true, carry = true,
+              find = true, hold = true, keep = true,
+              make = true, point = true, show = true,
+              stand = true, wake = true, work = true }
+          local parts = { up = true, out = true, off = true,
+              on = true, down = true, away = true, back = true,
+              over = true, through = true }
+          if verbs[words[i]] and words[i + 1]
+             and parts[words[i + 1]] then
+              return i + 1
+          end
+          return nil
+      end },
+    { id = "past_perfect", level = 3,
+      name = "Past perfect",
+      explain = "had + particípio: passado antes de outro passado. Ex.: she had left before I arrived, ela já tinha saido quando eu cheguei.",
+      check = function(words, i)
+          if words[i] ~= "had" then return nil end
+          local j = i + 1
+          if words[j] == "already" or words[j] == "never"
+             or words[j] == "just" or words[j] == "not" then
+              j = j + 1
+          end
+          if words[j] and en_is_participle(words[j]) then
+              return j
+          end
+          return nil
+      end },
+    { id = "modal_perfect", level = 3,
+      name = "Modal + have + particípio",
+      explain = "would/could/should/might + have + particípio: hipótese ou arrependimento sobre o passado. Ex.: I should have known, eu devia ter sabido.",
+      check = function(words, i)
+          local modal = { would = true, could = true,
+              should = true, might = true, must = true }
+          if modal[words[i]] and words[i + 1] == "have"
+             and words[i + 2]
+             and en_is_participle(words[i + 2]) then
+              return i + 2
+          end
+          return nil
+      end },
+    { id = "conditional", level = 3,
+      name = "Condicional com if e would",
+      explain = "if + passado, would + verbo: situação imaginada, não real. Ex.: if I knew, I would tell you, se eu soubesse, te contaria.",
+      check = function(words, i)
+          if words[i] ~= "if" then return nil end
+          for j = i + 1, math.min(i + 10, #words - 1) do
+              if words[j] == "would" and words[j + 1] then
+                  return j + 1
+              end
+          end
+          return nil
+      end },
+}
+
+local function ingles_state(self)
+    self:load_data()
+    if type(self.data.ingles) ~= "table" then
+        self.data.ingles = {}
+    end
+    local state = self.data.ingles
+    if type(state.palavras) ~= "table" then state.palavras = {} end
+    if type(state.estruturas) ~= "table" then
+        state.estruturas = {}
+    end
+    if type(state.escaneados) ~= "table" then
+        state.escaneados = {}
+    end
+    return state
+end
+
+-- Nível atual: comeca no 2 (ele já le em inglês); cada 3 itens
+-- aprendidos sobe o teto de estrutura e baixa o teto de marcas.
+local function ingles_level(state)
+    local learned = 0
+    for _, item in pairs(state.palavras) do
+        if type(item) == "table" and item.aprendida then
+            learned = learned + 1
+        end
+    end
+    for _, item in pairs(state.estruturas) do
+        if type(item) == "table" and item.aprendida then
+            learned = learned + 1
+        end
+    end
+    local level = 2 + math.floor(learned / 6)
+    if level > 3 then level = 3 end
+    return level, learned
+end
+
+-- Analise pura (testavel sem aparelho): texto + estado de
+-- aprendizado viram marcas ordenadas, estruturas primeiro.
+local function analyze_english(text, state)
+    state = state or { palavras = {}, estruturas = {} }
+    local level = ingles_level(state)
+    local cap = level >= 3 and 5 or 8
+    local lower = " " .. tostring(text or ""):lower()
+        :gsub("[^%a%s']", " ") .. " "
+    local words = {}
+    for word in lower:gmatch("[%a']+") do
+        words[#words + 1] = word:gsub("^'+", ""):gsub("'+$", "")
+    end
+    local marks, seen = {}, {}
+    local function learned_word(word)
+        local item = state.palavras[word]
+        return type(item) == "table" and item.aprendida
+    end
+    local function learned_structure(id)
+        local item = state.estruturas[id]
+        return type(item) == "table" and item.aprendida
+    end
+    -- Estruturas
+    for _, struct in ipairs(EN_STRUCTURES) do
+        if struct.level <= level
+           and not learned_structure(struct.id)
+           and #marks < cap then
+            local example = nil
+            if struct.check then
+                for i = 1, #words do
+                    local j = struct.check(words, i)
+                    if j then
+                        local parts = {}
+                        for k = i, j do parts[#parts + 1] = words[k] end
+                        example = table.concat(parts, " ")
+                        break
+                    end
+                end
+            elseif struct.pattern then
+                example = lower:match(struct.pattern)
+                if example then
+                    example = trim(example:gsub("%s+", " "))
+                    if #example > 80 then
+                        example = example:sub(1, 80)
+                    end
+                end
+            end
+            if example and example ~= "" then
+                marks[#marks + 1] = {
+                    kind = "estrutura", id = struct.id,
+                    level = struct.level, label = struct.name,
+                    example = example, explain = struct.explain,
+                }
+                seen[struct.id] = true
+            end
+        end
+    end
+    -- Palavras fora do básico, mais frequentes primeiro
+    local freq, order = {}, {}
+    for _, word in ipairs(words) do
+        if #word >= 5 and not EN_BASIC[word]
+           and not learned_word(word)
+           and (not word:match("ing$") or #word >= 8) then
+            if not freq[word] then
+                freq[word] = 0
+                order[#order + 1] = word
+            end
+            freq[word] = freq[word] + 1
+        end
+    end
+    table.sort(order, function(a, b)
+        if freq[a] ~= freq[b] then return freq[a] > freq[b] end
+        return #a > #b
+    end)
+    for _, word in ipairs(order) do
+        if #marks >= cap then break end
+        marks[#marks + 1] = {
+            kind = "palavra", id = word, level = level,
+            label = word, example = word,
+            count = freq[word],
+            explain = "Palavra fora do vocabulário básico"
+                .. (freq[word] > 1
+                    and (", aparece " .. freq[word]
+                         .. " vezes neste trecho") or "")
+                .. ". Toca em Contexto pra fichinha da Summy "
+                .. "com o sentido aqui na cena, ou marca "
+                .. "“já sei” pra ela sumir das próximas "
+                .. "varreduras.",
+        }
+    end
+    return marks, level
+end
+
+-- Texto legivel do livro aberto, por rotas em pcall conforme a
+-- versão/formato. Devolve texto, escopo ("livro", "página" ou
+-- "seleção") ou nil. Teto de tamanho pra não travar o Kindle.
+function EspacoLeituras:english_scan_text()
+    local doc = self.ui and self.ui.document
+    if not doc then return nil end
+    local info = self:open_book_info()
+    local current = info and as_number(info.reader_page) or 1
+    local total = info and as_number(info.reader_total_pages)
+    local function page_text(pageno)
+        if doc.getPageText then
+            local ok, text = pcall(function()
+                return doc:getPageText(pageno)
+            end)
+            if ok and type(text) == "string"
+               and trim(text) ~= "" then
+                return text
+            end
+        end
+        if doc.getPageXPointer and doc.getTextFromXPointers then
+            local ok, text = pcall(function()
+                local xp0 = doc:getPageXPointer(pageno)
+                local xp1 = doc:getPageXPointer(pageno + 1)
+                if xp0 and xp1 then
+                    return doc:getTextFromXPointers(xp0, xp1)
+                end
+                return nil
+            end)
+            if ok and type(text) == "string"
+               and trim(text) ~= "" then
+                return text
+            end
+        end
+        return nil
+    end
+    -- Livro inteiro quando der, com teto de páginas e caracteres.
+    if total and total > 1 then
+        local chunks, chars, pages = {}, 0, 0
+        local limit = math.min(total, 400)
+        for pageno = 1, limit do
+            local text = page_text(pageno)
+            if not text then
+                if pages == 0 then break end
+            else
+                chunks[#chunks + 1] = text
+                chars = chars + #text
+                pages = pages + 1
+                if chars > 250000 then break end
+            end
+        end
+        if pages > 1 then
+            return table.concat(chunks, "\n"), "livro ("
+                .. pages .. " páginas lidas)"
+        elseif pages == 1 then
+            return chunks[1], "página"
+        end
+    end
+    local text = page_text(current)
+    if text then return text, "página" end
+    local selected = trim(self:current_selection())
+    if selected ~= "" then return selected, "seleção" end
+    return nil
+end
+
+-- Sublinhado real no texto, quando a versão expõe busca +
+-- anotação. Melhor esforco em pcall: falhar aqui não impede a
+-- lista clicavel. Nota leva a explicação, então tocar no
+-- sublinhado no KOReader mostra o aprendizado.
+function EspacoLeituras:english_underline(marks)
+    local doc = self.ui and self.ui.document
+    local annotation = self.ui and self.ui.annotation
+    if not (doc and doc.findText and annotation
+            and annotation.addItem) then
+        return 0
+    end
+    local existing = {}
+    if type(annotation.annotations) == "table" then
+        for _, item in ipairs(annotation.annotations) do
+            if type(item) == "table"
+               and type(item.note) == "string" then
+                existing[item.note] = true
+            end
+        end
+    end
+    local added = 0
+    for _, mark in ipairs(marks) do
+        if added >= 20 then break end
+        local note = "KoSummy inglês: " .. mark.label .. ". "
+            .. mark.explain
+        if not existing[note] then
+            local ok = pcall(function()
+                local hits = doc:findText(mark.example, nil,
+                    false, true, 0, 1)
+                local hit = type(hits) == "table" and hits[1]
+                if type(hit) == "table" and hit.pos0 and hit.pos1 then
+                    annotation:addItem({
+                        pos0 = hit.pos0, pos1 = hit.pos1,
+                        text = mark.example, note = note,
+                        drawer = "underscore",
+                        pageno = hit.pageno,
+                    })
+                    added = added + 1
+                end
+            end)
+            if not ok then break end
+        end
+    end
+    return added
+end
+
+function EspacoLeituras:english_mark_seen(mark, learned)
+    local state = ingles_state(self)
+    local bucket = mark.kind == "palavra" and state.palavras
+        or state.estruturas
+    local item = bucket[mark.id]
+    if type(item) ~= "table" then
+        item = { vistas = 0 }
+        bucket[mark.id] = item
+    end
+    item.vistas = (as_number(item.vistas) or 0) + 1
+    item.ultimaVez = now_iso()
+    if learned or item.vistas >= 3 then
+        item.aprendida = true
+    end
+    self:save_data()
+    return item
+end
+
+function EspacoLeituras:show_english_mark(mark, marks, scope)
+    local item = self:english_mark_seen(mark, false)
+    local dialog
+    local lines = {
+        mark.kind == "palavra" and "Palavra" or "Estrutura",
+        "",
+        "“" .. mark.example .. "”",
+        "",
+        mark.explain,
+    }
+    if item.aprendida then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "Você já viu isso 3 vezes: "
+            .. "considero aprendido e paro de marcar. ✦"
+    end
+    dialog = ButtonDialog:new{
+        title = "Inglês: " .. mark.label .. " · “"
+            .. truncate_text(mark.example, 36) .. "”",
+        buttons = {
+            { { text = "Ler a explicação",
+                callback = function()
+                    show_text("Inglês: " .. mark.label,
+                        table.concat(lines, "\n"))
+                end } },
+            { { text = "Já sei, não marca mais",
+                callback = function()
+                    UIManager:close(dialog)
+                    self:english_mark_seen(mark, true)
+                    show_info("Anotado, divo ✦ “" .. mark.label
+                        .. "” some das próximas varreduras.")
+                    self:show_english_marks(marks, scope)
+                end } },
+            { { text = "Contexto (Summy) neste trecho",
+                callback = function()
+                    UIManager:close(dialog)
+                    self:contexto_from_selection(mark.example)
+                end } },
+            { { text = "Voltar pra lista",
+                callback = function()
+                    UIManager:close(dialog)
+                    self:show_english_marks(marks, scope)
+                end } },
+        },
+    }
+    UIManager:show(dialog)
+end
+
+function EspacoLeituras:show_english_marks(marks, scope)
+    local state = ingles_state(self)
+    local level, learned = ingles_level(state)
+    local items = { {
+        text = "Nível " .. level .. " · " .. learned
+            .. " aprendido(s) · varredura: " .. tostring(scope),
+        callback = function() end,
+    } }
+    if #marks == 0 then
+        items[#items + 1] = {
+            text = "Nada novo pra marcar aqui, divo ✦",
+            callback = function() end,
+        }
+    end
+    for _, mark in ipairs(marks) do
+        local bucket = mark.kind == "palavra" and state.palavras
+            or state.estruturas
+        local item = bucket[mark.id]
+        local done = type(item) == "table" and item.aprendida
+        items[#items + 1] = {
+            text = (done and "○ " or "● ")
+                .. (mark.kind == "palavra" and "Palavra: "
+                    or "Estrutura: ") .. mark.label
+                .. " · “" .. truncate_text(mark.example, 42)
+                .. "”",
+            callback = guarded(function()
+                self:show_english_mark(mark, marks, scope)
+            end),
+        }
+    end
+    local menu = Menu:new{
+        title = "Inglês: marcas pra aprender ✦",
+        item_table = items,
+        width = math.floor(Screen:getWidth() * 0.94),
+        height = math.floor(Screen:getHeight() * 0.9),
+    }
+    UIManager:show(menu)
+end
+
+function EspacoLeituras:scan_english()
+    self:load_data()
+    if not (self.ui and self.ui.document) then
+        show_info("Abre o livro em inglês primeiro, divo, "
+            .. "aí eu escaneio.", 8)
+        return false
+    end
+    show_info("Escaneando o inglês, divo…")
+    local function attempt()
+        local text, scope = self:english_scan_text()
+        if not text then
+            show_info("Não consegui ler o texto deste livro "
+                .. "por dentro, divo. Seleciona um trecho e "
+                .. "tenta de novo, ou usa o Contexto na "
+                .. "palavra. O formato/versão pode não expor "
+                .. "o texto pro plugin.", 10)
+            return
+        end
+        local state = ingles_state(self)
+        local marks = analyze_english(text, state)
+        local underlined = 0
+        pcall(function()
+            underlined = self:english_underline(marks)
+        end)
+        local book, info = self:ensure_open_book()
+        if book then
+            state.escaneados[tostring(book.id)] = {
+                em = now_iso(), marcas = #marks,
+                escopo = scope,
+            }
+            self:save_data()
+        end
+        if underlined > 0 then
+            show_info(underlined .. " marca(s) sublinhada(s) "
+                .. "no texto ✦ Toca nelas ou abre a lista.", 6)
+        end
+        self:show_english_marks(marks, scope)
+    end
+    if UIManager.scheduleIn then
+        UIManager:scheduleIn(0.3, guarded(attempt))
+    else
+        attempt()
+    end
+    return true
+end
+
+function EspacoLeituras:show_english_progress()
+    local state = ingles_state(self)
+    local level, learned = ingles_level(state)
+    local lines = {
+        "Nível atual: " .. level .. " de 3",
+        "Aprendidos: " .. learned,
+        "",
+        "Palavras aprendidas:",
+    }
+    local any = false
+    for word, item in pairs(state.palavras) do
+        if type(item) == "table" and item.aprendida then
+            lines[#lines + 1] = "○ " .. word
+            any = true
+        end
+    end
+    if not any then lines[#lines + 1] = "nenhuma ainda" end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Estruturas aprendidas:"
+    any = false
+    for id, item in pairs(state.estruturas) do
+        if type(item) == "table" and item.aprendida then
+            lines[#lines + 1] = "○ " .. id
+            any = true
+        end
+    end
+    if not any then lines[#lines + 1] = "nenhuma ainda" end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "O que você aprende some das próximas "
+        .. "varreduras, e estruturas mais avançadas entram "
+        .. "conforme o nível sobe."
+    show_text("Inglês: meu progresso", table.concat(lines, "\n"))
+end
+
 
 ---------------------------------------------------------------------------
 -- Buscar capa (v2.7.0): candidatas de fontes boas (Skoob,
@@ -5763,6 +6469,7 @@ end
 
 function KoSummy:show_home()
     self:load_data()
+    pcall(function() self:notify_new_answers() end)
     -- Depois que a tela inicial abrir, pra o diálogo ficar por cima.
     self._home_open = true
     pcall(function()
@@ -6069,6 +6776,19 @@ function KoSummy:show_about()
                         .. "Summy volta na sincronização, sem "
                         .. "spoiler além do seu ponto. Sem Wi-Fi, "
                         .. "fica na fila.\n"
+                        .. "• Contexto avisa de forma discreta "
+                        .. "quando a Summy responde: ao "
+                        .. "sincronizar, ao abrir o livro ou ao "
+                        .. "voltar pro Kindle, uma vez por "
+                        .. "resposta, sem interromper a "
+                        .. "leitura.\n"
+                        .. "• Inglês: escanear o livro aberto "
+                        .. "marca palavras e estruturas pra "
+                        .. "tocar e aprender, tudo local e sem "
+                        .. "chave paga. O que você marca como "
+                        .. "aprendido some das próximas "
+                        .. "varreduras e estruturas mais "
+                        .. "avançadas entram.\n"
                         .. "• Buscar capa na ficha: candidatas do "
                         .. "Skoob, Goodreads, Amazon e Google Books "
                         .. "pra você escolher a edição; o link "
@@ -7514,6 +8234,12 @@ function KoSummy:onDispatcherRegisterActions()
         title = "Contexto da seleção (Summy)",
         general = true,
     }) end)
+    pcall(function() Dispatcher:registerAction("kosummy_ingles", {
+        category = "none",
+        event = "KoSummyIngles",
+        title = "Escanear inglês (KoSummy)",
+        general = true,
+    }) end)
 end
 
 function KoSummy:onKoSummyOpen()
@@ -7539,6 +8265,12 @@ function KoSummy:onKoSummyQuote()
     local ok, err = pcall(function()
         self:save_quote_from_selection()
     end)
+    if not ok then show_error(err) end
+    return true
+end
+
+function KoSummy:onKoSummyIngles()
+    local ok, err = pcall(function() self:scan_english() end)
     if not ok then show_error(err) end
     return true
 end
@@ -7687,6 +8419,14 @@ end
 -- aqui é engolido em silêncio, nunca fecha o KOReader.
 function KoSummy:onReaderReady()
     pcall(function() self:auto_register_open_book() end)
+    pcall(function() self:notify_new_answers() end)
+    return true
+end
+
+-- Voltou pro Kindle: se a Summy respondeu enquanto ele lia ou
+-- dormia, aviso discreto uma vez, sem interromper.
+function KoSummy:onResume()
+    pcall(function() self:notify_new_answers() end)
     return true
 end
 
@@ -7789,6 +8529,11 @@ function KoSummy:addToMainMenu(menu_items)
               callback = guarded(function() self:show_quotes() end) },
             { text = "Contexto: respostas da Summy",
               callback = guarded(function() self:show_contexto() end) },
+            { text = "Inglês: escanear livro aberto",
+              callback = guarded(function() self:scan_english() end) },
+            { text = "Inglês: meu progresso",
+              callback = guarded(function()
+                  self:show_english_progress() end) },
         },
     }
     -- Aba propria no topo do leitor (so com livro aberto; no
@@ -7818,10 +8563,18 @@ function KoSummy:addToMainMenu(menu_items)
             callback = guarded(function()
                 self:show_quotes() end) }
         menu_items.kosummy_tab_answers = {
-            text = "Contexto: respostas da Summy",
+            text = "Contexto: respostas da Summy"
+                .. (self:unread_answers_count() > 0
+                    and (" ●" .. self:unread_answers_count())
+                    or ""),
             sorting_hint = "kosummy_tab",
             callback = guarded(function()
                 self:show_contexto() end) }
+        menu_items.kosummy_tab_ingles = {
+            text = "Inglês: escanear e aprender",
+            sorting_hint = "kosummy_tab",
+            callback = guarded(function()
+                self:scan_english() end) }
     end
 end
 
@@ -7927,6 +8680,9 @@ KoSummy._internals = {
     authors_text = authors_text,
     normalize_book_authors = normalize_book_authors,
     dict_popup_word = dict_popup_word,
+    analyze_english = analyze_english,
+    ingles_level = ingles_level,
+    show_discreet_notice = show_discreet_notice,
 }
 
 return KoSummy
