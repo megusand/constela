@@ -1,9 +1,12 @@
 --[[--
-KoSummy — a biblioteca pessoal do Gus dentro do KOReader.
+KoSummy: a biblioteca pessoal do Gus dentro do KOReader.
 
 Capas, biblioteca em grade, resenhas, constelação de emoções,
 check-ins guiados, citações do trecho selecionado, Contexto
-(estilo X-Ray, respondido pela Summy via GitHub), estatísticas,
+(estilo X-Ray, respondido pela Summy via GitHub, tambem na
+janela do dicionario), aba propria no leitor, paginas
+verdadeiras do arquivo/cadastro com conversao por proporcao,
+estatisticas,
 registro automático ao ler, sincronização bidirecional com o
 Constela (GitHub, mescla sem um apagar o outro; capa viaja pelo
 link e é baixada aqui) e
@@ -48,7 +51,7 @@ local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Screen = Device.screen
 
-local PLUGIN_VERSION = "2.7.0"
+local PLUGIN_VERSION = "2.8.0"
 local SCHEMA_VERSION = 1
 
 ---------------------------------------------------------------------------
@@ -61,7 +64,7 @@ local function show_error(err)
     if #msg > 280 then msg = msg:sub(1, 280) .. "…" end
     local ok = pcall(function()
         UIManager:show(InfoMessage:new{
-            text = "Algo quebrou aqui, bb — volta e tenta de novo.\n\n"
+            text = "Algo quebrou aqui, bb: volta e tenta de novo.\n\n"
                 .. "(" .. msg .. ")",
             timeout = 8,
         })
@@ -125,7 +128,7 @@ local EspacoLeituras = KoSummy
 ---------------------------------------------------------------------------
 -- Rede: NENHUMA operação (update, sync automática/manual, capas,
 -- capa por link) sem conexão confirmada por
--- NetworkMgr:isConnected(). Sem Wi-Fi — ou sem como confirmar —
+-- NetworkMgr:isConnected(). Sem Wi-Fi: ou sem como confirmar
 -- é zero tentativa HTTPS: automática pula em silêncio, manual
 -- mostra mensagem amigável. Nada de ligar/esperar Wi-Fi aqui:
 -- esperar o Wi-Fi ligar travava a tela no Kindle do Gus
@@ -156,9 +159,12 @@ local function net_timeout(timeout)
     return t
 end
 
--- KoSummy no TOPO da aba Ferramentas (gerenciador e leitor):
--- sorting_hint sozinho só escolhe a aba; é preciso entrar na lista
--- de ordem. Feito cedo e de forma idempotente.
+-- KoSummy no TOPO da aba Ferramentas (gerenciador e leitor) e,
+-- no leitor, aba propria no topo (v2.8.0, pedido do Gus):
+-- sorting_hint sozinho so escolhe a aba; e preciso entrar na
+-- lista de ordem e, pra aba nova, em KOMenu:menu_buttons com a
+-- lista de itens em order.kosummy_tab. Tudo idempotente e em
+-- pcall: versao sem esse caminho mantem Ferramentas.
 for _, mod in ipairs{ "ui/elements/filemanager_menu_order",
                        "ui/elements/reader_menu_order" } do
     local ok, order = pcall(require, mod)
@@ -169,6 +175,27 @@ for _, mod in ipairs{ "ui/elements/filemanager_menu_order",
             end
         end
         table.insert(order.tools, 1, "kosummy")
+    end
+end
+do
+    local ok, order = pcall(require,
+        "ui/elements/reader_menu_order")
+    if ok and type(order) == "table" then
+        order.kosummy_tab = {
+            "kosummy_tab_open", "kosummy_tab_checkin",
+            "kosummy_tab_contexto", "kosummy_tab_quote",
+            "kosummy_tab_quotes", "kosummy_tab_answers",
+        }
+        local buttons = order["KOMenu:menu_buttons"]
+        if type(buttons) == "table" then
+            local found = false
+            for _, id in ipairs(buttons) do
+                if id == "kosummy_tab" then found = true end
+            end
+            if not found then
+                table.insert(buttons, 1, "kosummy_tab")
+            end
+        end
     end
 end
 
@@ -459,6 +486,110 @@ local function as_number(value)
     return nil
 end
 
+-- Paginas verdadeiras (v2.8.0, pedido do Gus em 30/12/2026):
+-- no leitor, cada virada conta (109 telas na fic); no KoSummy e
+-- no Constela, vale o total do arquivo/cadastro (65). Pagina do
+-- leitor vira pagina verdadeira por proporcao, arredondando pra
+-- cima pra progresso nao sumir: 103/109 de 65 vira 62.
+local function convert_reader_page(reader_page, reader_total,
+                                   true_total)
+    reader_page = as_number(reader_page)
+    reader_total = as_number(reader_total)
+    true_total = as_number(true_total)
+    if not reader_page then return nil end
+    if not true_total or true_total <= 0 then
+        return math.max(1, math.floor(reader_page + 0.5))
+    end
+    if not reader_total or reader_total <= 0
+       or reader_total == true_total then
+        return math.max(1, math.min(true_total,
+            math.floor(reader_page + 0.5)))
+    end
+    local converted = math.ceil(reader_page / reader_total
+                                * true_total)
+    return math.max(1, math.min(true_total, converted))
+end
+
+-- Total verdadeiro conhecido: paginas do arquivo (metadado) ou
+-- cadastro que nao veio da contagem do leitor. pagesSource
+-- "koreader"/"leitor" e provisorio, nao manda na conversao.
+local function true_total_pages(book, info)
+    local file_pages = info and as_number(info.file_pages)
+    if file_pages and file_pages > 0 then
+        return math.floor(file_pages + 0.5)
+    end
+    if book and as_number(book.pages) and book.pages > 0
+       and book.pagesSource ~= "koreader"
+       and book.pagesSource ~= "leitor" then
+        return math.floor(book.pages + 0.5)
+    end
+    return nil
+end
+
+-- Pagina verdadeira a partir do info do livro aberto.
+local function true_page(book, info)
+    if not info then return nil end
+    local reader_page = as_number(info.reader_page)
+        or as_number(info.page)
+    if not reader_page then return nil end
+    return convert_reader_page(reader_page,
+        as_number(info.reader_total_pages)
+            or as_number(info.total_pages),
+        true_total_pages(book, info))
+end
+
+-- Varios autores (Constela v0.12.0): book.authors e a lista,
+-- book.author continua texto junto pra compatibilidade.
+local function split_authors(value)
+    local result = {}
+    if type(value) == "table" then
+        for _, author in ipairs(value) do
+            local name = trim(author)
+            if name ~= "" then result[#result + 1] = name end
+        end
+        return result
+    end
+    local text = trim(value)
+    if text == "" then return result end
+    for part in (text .. ","):gmatch("(.-)%s*[,;]%s*") do
+        for sub in (trim(part) .. " & "):gmatch("(.-)%s+&%s+") do
+            local name = trim(sub)
+            if name ~= "" then result[#result + 1] = name end
+        end
+    end
+    return result
+end
+
+local function authors_text(book)
+    if type(book) ~= "table" then return "" end
+    local list = split_authors(book.authors)
+    if #list > 0 then return table.concat(list, ", ") end
+    return as_text(book.author)
+end
+
+local function normalize_book_authors(book)
+    if type(book) ~= "table" then return book end
+    local list = split_authors(book.authors)
+    if #list == 0 then list = split_authors(book.author) end
+    if #list > 0 then
+        book.authors = list
+        book.author = table.concat(list, ", ")
+    end
+    if (book.seriesVolume == nil or book.seriesVolume == "")
+       and book.seriesOrder ~= nil and book.seriesOrder ~= "" then
+        book.seriesVolume = book.seriesOrder
+    end
+    if (book.seriesOrder == nil or book.seriesOrder == "")
+       and book.seriesVolume ~= nil
+       and book.seriesVolume ~= "" then
+        book.seriesOrder = book.seriesVolume
+    end
+    if type(book.estantesOcultas) ~= "table" then
+        book.estantesOcultas = {}
+    end
+    return book
+end
+
 local function today()
     return os.date("%Y-%m-%d")
 end
@@ -707,7 +838,7 @@ end
 -- Separado pra poder ser simulado nos testes (KoSummy._http_get).
 local function http_get(url, timeout)
     if not wifi_connected() then
-        return nil, "sem Wi-Fi — liga o Wi-Fi do Kindle e tenta de novo"
+        return nil, "sem Wi-Fi: liga o Wi-Fi do Kindle e tenta de novo"
     end
     local current = url
     for _ = 1, 6 do
@@ -756,7 +887,7 @@ local function http_get(url, timeout)
         elseif code == 404 then
             return nil, "não achei esse endereço (404)"
         elseif code == 0 then
-            return nil, "sem resposta da rede — o Wi-Fi tá ligado?"
+            return nil, "sem resposta da rede: o Wi-Fi tá ligado?"
         else
             return nil, "o site respondeu com código " .. code
         end
@@ -824,7 +955,7 @@ end
 
 function EspacoLeituras:data_candidates()
     -- Nome novo primeiro; o arquivo da época "espaco-leituras" continua
-    -- sendo aceito (e, se for o que existir, é nele que salva — nada se
+    -- sendo aceito (e, se for o que existir, é nele que salva: nada se
     -- perde na troca de nome pra KoSummy).
     local paths = {}
     local sd = settings_dir()
@@ -1537,7 +1668,7 @@ end
 -- Baixa, valida e instala a atualização do GitHub.
 local function install_github_update(update)
     if not wifi_connected() then
-        return nil, "sem Wi-Fi — liga o Wi-Fi do Kindle e tenta de novo"
+        return nil, "sem Wi-Fi: liga o Wi-Fi do Kindle e tenta de novo"
     end
     local getter = KoSummy._http_get or http_get
     local new_main, err_main = getter(update.main_url, 10)
@@ -1806,7 +1937,7 @@ local function b64_decode(text)
 end
 
 ---------------------------------------------------------------------------
--- Mescla (função pura, mesma lógica do Constela — ver SYNC-SPEC.md)
+-- Mescla (função pura, mesma lógica do Constela: ver SYNC-SPEC.md)
 ---------------------------------------------------------------------------
 
 -- Carimbo comparável do item; ausente = "1970" (spec).
@@ -1868,9 +1999,11 @@ end
 -- (veio de uma versão mais nova do outro lado) e é preservado
 -- mesmo quando o vencedor é o outro item (spec).
 local KNOWN_FIELDS = {
-    book = { id=true, title=true, author=true, publisher=true,
-        year=true, pages=true, genre=true, language=true,
-        format=true, kind=true, series=true, seriesOrder=true,
+    book = { id=true, title=true, author=true, authors=true,
+        publisher=true, year=true, pages=true, genre=true,
+        language=true, format=true, kind=true, series=true,
+        seriesOrder=true, seriesVolume=true,
+        estantesOcultas=true, notaOrigem=true, isbn=true,
         shelf=true, notes=true, coverUrl=true, updatedAt=true,
         createdAt=true, readings=true, checkins=true,
         autoRegistered=true, pagesSource=true, cover=true,
@@ -1883,6 +2016,7 @@ local KNOWN_FIELDS = {
         seal=true, review=true, reviewAlt=true, emotions=true,
         progressPage=true, progressPercent=true,
         progressTotalPages=true, progressUpdatedAt=true,
+        readerPage=true, readerTotalPages=true,
         updatedAt=true, createdAt=true },
     checkin = { id=true, bookId=true, readingId=true, date=true,
         page=true, percent=true, comment=true, note=true,
@@ -1909,7 +2043,7 @@ local function merge_reading(local_r, remote_r, book, ctx)
     fill_unknown_fields(result, loser, "reading")
     fill_empty(result, loser, "bookId")
     -- Resenha: o Kindle não tem editor de resenha, então resenha
-    -- vazia nunca é exclusão intencional — preenche com a do outro
+    -- vazia nunca é exclusão intencional: preenche com a do outro
     -- lado em vez de apagar (é o "um não apaga o outro" do Gus).
     fill_empty(result, loser, "review")
     fill_empty(result, loser, "emotions")
@@ -2082,6 +2216,33 @@ local function merge_book(local_b, remote_b, ctx)
     result.coverSync = merged_cover_sync
     fill_unknown_fields(result, loser, "book")
     fill_empty(result, loser, "coverUrl")
+    -- Constela v0.12.0: serie/volume, varios autores, estantes
+    -- ocultas e nota oculta preservados. Nota e estantes nunca
+    -- sao exibidas aqui, so viajam na sincronizacao.
+    fill_empty(result, loser, "authors")
+    fill_empty(result, loser, "author")
+    fill_empty(result, loser, "series")
+    fill_empty(result, loser, "seriesOrder")
+    fill_empty(result, loser, "seriesVolume")
+    fill_empty(result, loser, "estantesOcultas")
+    fill_empty(result, loser, "notaOrigem")
+    fill_empty(result, loser, "isbn")
+    -- Uniao das estantes ocultas dos dois lados, sem duplicar.
+    if type(result.estantesOcultas) == "table"
+       and type(loser.estantesOcultas) == "table" then
+        local seen = {}
+        for _, shelf in ipairs(result.estantesOcultas) do
+            seen[tostring(shelf)] = true
+        end
+        for _, shelf in ipairs(loser.estantesOcultas) do
+            if not seen[tostring(shelf)] then
+                result.estantesOcultas[#result.estantesOcultas + 1] =
+                    shelf
+                seen[tostring(shelf)] = true
+            end
+        end
+    end
+    normalize_book_authors(result)
     result.readings = merge_by_id(local_readings, remote_readings,
         function(l, r) return merge_reading(l, r, result, ctx) end)
     result.checkins = merge_by_id(local_checkins, remote_checkins,
@@ -2195,7 +2356,7 @@ end
 -- Aplica tombstones ao estado mesclado. Item com updatedAt maior
 -- que o deletedAt volta (spec). Livro/leitura com filho editado
 -- DEPOIS da exclusão também volta, com updatedAt promovido ao do
--- filho — assim o outro lado, mesmo aplicando a regra literal,
+-- filho: assim o outro lado, mesmo aplicando a regra literal,
 -- enxerga item mais novo que o tombstone e converge em vez de
 -- ficar apagando e ressuscitando a cada sync.
 local function apply_tombstones(state)
@@ -2340,16 +2501,24 @@ local function merge_sync(local_state, remote_state, opts)
                                       remote_copy.tombstones),
         conflicts = ctx.conflicts,
     }
+    for _, book in ipairs(merged.books or {}) do
+        if type(book) == "table" then
+            normalize_book_authors(book)
+        end
+    end
     apply_tombstones(merged)
     return merged, { new_conflicts = ctx.new_conflicts }
 end
 
 -- Estado local no formato sync (sem capa local, sem token, sem
--- comentários/changes/fileMap — isso é só do Kindle).
+-- comentários/changes/fileMap: isso é só do Kindle).
 local function build_sync_state(data)
     local books = deep_copy(data.books or {})
     for _, book in ipairs(books) do
-        if type(book) == "table" then strip_local_cover_fields(book) end
+        if type(book) == "table" then
+            strip_local_cover_fields(book)
+            normalize_book_authors(book)
+        end
     end
     return {
         books = books,
@@ -2494,7 +2663,7 @@ end
 -- Mockável nos testes via KoSummy._sync_http(method,url,headers,body).
 local function sync_http_request(method, url, headers, body, timeout)
     if not wifi_connected() then
-        return nil, "sem Wi-Fi — liga o Wi-Fi do Kindle e tenta de novo"
+        return nil, "sem Wi-Fi: liga o Wi-Fi do Kindle e tenta de novo"
     end
     timeout = net_timeout(timeout)
     if KoSummy._sync_http then
@@ -2522,7 +2691,7 @@ local function sync_http_request(method, url, headers, body, timeout)
         return nil, "falha de rede: " .. tostring(result)
     end
     if result == nil then
-        return nil, "sem resposta da rede — o Wi-Fi tá ligado? ("
+        return nil, "sem resposta da rede: o Wi-Fi tá ligado? ("
             .. tostring(code) .. ")"
     end
     return tonumber(code) or 0, table.concat(chunks)
@@ -2572,7 +2741,7 @@ end
 -- capas/<id>.jpg pelo repositório. A capa viaja pelo LINK
 -- (book.coverUrl no biblioteca-sync.json, escolhido no Buscar
 -- capa ou colado na mão) e aqui só BAIXAMOS a imagem do link
--- quando o livro ainda não tem capa local — lotes pequenos, só
+-- quando o livro ainda não tem capa local: lotes pequenos, só
 -- no sync manual, lendo primeiro. Capa local existente NUNCA é
 -- apagada nem substituída por esta fase; falha num link pula só
 -- ele e não quebra o sync de dados. coverSync antigo continua
@@ -2716,7 +2885,7 @@ function EspacoLeituras:do_sync(opts)
             if type(decoded) ~= "table"
                or type(decoded.books) ~= "table" then
                 return false, "o arquivo de sincronização no GitHub "
-                    .. "veio ilegível. Nada foi alterado — avisa a "
+                    .. "veio ilegível. Nada foi alterado: avisa a "
                     .. "Summy antes de tentar de novo, divo."
             end
             remote_state = sync_comparable(decoded)
@@ -2729,7 +2898,7 @@ function EspacoLeituras:do_sync(opts)
             now = synced_at,
         })
         -- Capas pelo link (spec v3): só BAIXA coverUrl de livro
-        -- sem capa local, lotes pequenos e SÓ no sync manual —
+        -- sem capa local, lotes pequenos e SÓ no sync manual
         -- na automática (abertura) rede extra bloqueava a tela
         -- (v2.6.0). Falha num link não quebra os dados.
         local covers = { downloaded = 0, remaining = 0, failed = 0 }
@@ -3148,7 +3317,7 @@ function EspacoLeituras:show_quotes(book)
         local label = "“" .. truncate_text(trim(quote.text)
             :gsub("%s+", " "), 90) .. "”"
         if not book and b then
-            label = label .. " — " .. as_text(b.title)
+            label = label .. ": " .. as_text(b.title)
         end
         if as_number(quote.page) then
             label = label .. " · p. " .. quote.page
@@ -3161,7 +3330,7 @@ function EspacoLeituras:show_quotes(book)
         }
     end
     local menu = Menu:new{
-        title = book and ("Citações — " .. as_text(book.title))
+        title = book and ("Citações: " .. as_text(book.title))
             or "Citações ✦ (" .. #quotes .. ")",
         item_table = items,
         width = math.floor(Screen:getWidth() * 0.94),
@@ -3237,7 +3406,7 @@ function EspacoLeituras:save_quote_from_selection(selected_text)
         text = trim(text)
     end
     if text == "" then
-        show_info("Seleciona um trecho do livro primeiro, divo — "
+        show_info("Seleciona um trecho do livro primeiro, divo: "
             .. "segura no texto, arrasta e aí toca em "
             .. "“Salvar citação”.", 8)
         return false
@@ -3248,7 +3417,7 @@ function EspacoLeituras:save_quote_from_selection(selected_text)
             .. "citação, divo. Abre o livro e tenta de novo.", 8)
         return false
     end
-    page = page or (info and as_number(info.page))
+    page = page or (info and true_page(book, info))
     local quote, is_new = self:add_quote(book, text, page)
     if not quote then
         show_info("Não consegui guardar a citação, divo.")
@@ -3477,13 +3646,17 @@ function EspacoLeituras:ask_contexto(book, info, trecho, pergunta)
         bookId = book and book.id or nil,
         bookTitle = book and book.title
             or (info and info.title) or "",
-        author = book and book.author
+        author = book and authors_text(book)
             or (info and info.authors) or "",
-        page = info and as_number(info.page) or nil,
+        page = info and true_page(book, info) or nil,
+        readerPage = info and as_number(info.reader_page)
+            or nil,
         percent = info and as_number(info.percent) or nil,
         trecho = trecho,
         palavra = words <= 4 and trecho or "",
         pergunta = trim(pergunta),
+        tipo = trim(pergunta) == "" and "contexto_geral"
+            or "pergunta_curta",
         status = "pendente",
         createdAt = now_iso(),
         updatedAt = now_iso(),
@@ -3504,7 +3677,7 @@ function EspacoLeituras:ask_contexto(book, info, trecho, pergunta)
                     .. "de novo (ou abre Sobre → Contexto) pra ver "
                     .. "a fichinha.", 8)
             else
-                show_info("Guardei sua pergunta na fila, divo — "
+                show_info("Guardei sua pergunta na fila, divo: "
                     .. "não consegui enviar agora ("
                     .. tostring(ok and report and report.error
                                 or report)
@@ -3531,7 +3704,7 @@ end
 
 -- Fluxo do botão/menu "Contexto (Summy)": seleção (ou texto
 -- digitado), pergunta opcional, envia ou enfileira.
-function EspacoLeituras:contexto_from_selection(selected_text)
+function EspacoLeituras:contexto_from_selection(selected_text, opts)
     self:load_data()
     local trecho = trim(selected_text)
     if trecho == "" then
@@ -3541,7 +3714,7 @@ function EspacoLeituras:contexto_from_selection(selected_text)
     local function ask_optional(final_trecho)
         local dialog
         dialog = InputDialog:new{
-            title = "Contexto (Summy) — pergunta opcional",
+            title = "Contexto (Summy): pergunta opcional",
             input = "",
             input_hint = "ex.: o que essa palavra quer dizer aqui? "
                 .. "(vazio = contexto geral)",
@@ -3561,13 +3734,20 @@ function EspacoLeituras:contexto_from_selection(selected_text)
         dialog:onShowKeyboard()
     end
     if trecho ~= "" then
-        ask_optional(trecho)
+        -- Toque: contexto geral direto, sem dialogo e sem pedir
+        -- autorizacao no chat. Pergunta curta so quando ele
+        -- pede (segurar o botao ou item proprio no menu).
+        if opts and opts.ask_question then
+            ask_optional(trecho)
+        else
+            self:ask_contexto(book, info, trecho, "")
+        end
         return true
     end
     -- Sem seleção: digita a palavra/trecho na mão.
     local dialog
     dialog = InputDialog:new{
-        title = "Contexto (Summy) — palavra ou trecho",
+        title = "Contexto (Summy): palavra ou trecho",
         input = "",
         input_hint = "cola ou digita a palavra/trecho em inglês",
         buttons = { {
@@ -3641,7 +3821,7 @@ function EspacoLeituras:show_contexto()
             if not wifi_connected() then
                 show_info("Sem Wi-Fi não consigo conferir o "
                     .. "Contexto, divo. Liga o Wi-Fi e tenta de "
-                    .. "novo — sua fila continua guardada.")
+                    .. "novo: sua fila continua guardada.")
                 return
             end
             show_info("Conferindo com a Summy…")
@@ -3672,7 +3852,7 @@ function EspacoLeituras:show_contexto()
     } }
     if #all == 0 then
         items[#items + 1] = {
-            text = "Nenhuma pergunta ainda — seleciona uma palavra "
+            text = "Nenhuma pergunta ainda: seleciona uma palavra "
                 .. "no livro e toca em Contexto (Summy)",
             callback = function() end,
         }
@@ -3687,7 +3867,7 @@ function EspacoLeituras:show_contexto()
                 and pergunta.palavra or pergunta.trecho or "")
                 :gsub("%s+", " "), 60)
         if as_text(pergunta.bookTitle) ~= "" then
-            label = label .. " — "
+            label = label .. ": "
                 .. truncate_text(as_text(pergunta.bookTitle), 30)
         end
         label = label .. (pergunta.status == "respondida"
@@ -3714,7 +3894,7 @@ end
 -- Imagens), Gus escolhe a edição, capa entra local e o coverUrl
 -- sincroniza pro Constela baixar a mesma. Parsers best-effort
 -- espelhando os do Constela: essas fontes não têm API aberta,
--- então a busca pode voltar vazia se bloquearem/mudarem o HTML —
+-- então a busca pode voltar vazia se bloquearem/mudarem o HTML
 -- aí a mensagem é graciosa e capa por link continua valendo.
 ---------------------------------------------------------------------------
 
@@ -3864,7 +4044,7 @@ function EspacoLeituras:show_cover_search(book, on_done)
     self:load_data()
     if not wifi_connected() then
         show_info("Sem Wi-Fi não consigo buscar capa, divo.\n"
-            .. "Liga o Wi-Fi do Kindle e tenta de novo — ou usa "
+            .. "Liga o Wi-Fi do Kindle e tenta de novo: ou usa "
             .. "a capa por link.", 8)
         return false
     end
@@ -3881,7 +4061,7 @@ function EspacoLeituras:show_cover_search(book, on_done)
             return
         end
         if #candidates == 0 then
-            show_text("Buscar capa — " .. as_text(book.title),
+            show_text("Buscar capa: " .. as_text(book.title),
                 "Não achei candidata nas fontes boas, divo "
                 .. "(Skoob, Goodreads, Amazon e Google Books "
                 .. "podem bloquear a busca ou não ter essa "
@@ -3921,7 +4101,7 @@ function EspacoLeituras:show_cover_search(book, on_done)
             } }
         end
         buttons[#buttons + 1] = { {
-            text = "Nenhuma é a minha edição — cancelar",
+            text = "Nenhuma é a minha edição: cancelar",
             callback = function() end,
         } }
         local dialog
@@ -3933,7 +4113,7 @@ function EspacoLeituras:show_cover_search(book, on_done)
             end
         end
         dialog = ButtonDialog:new{
-            title = "Buscar capa — escolhe a sua edição, divo",
+            title = "Buscar capa: escolhe a sua edição, divo",
             buttons = buttons,
         }
         UIManager:show(dialog)
@@ -3965,6 +4145,17 @@ function EspacoLeituras:open_book_info()
         local base = tostring(info.file):match("([^/]+)$") or ""
         info.title = trim(base:gsub("%.[^%.]+$", "")
             :gsub("[_%-]+", " "))
+    end
+    -- Paginas do arquivo (metadado), quando a edicao declara:
+    -- e o total verdadeiro. Sem metadado, vale o cadastro.
+    for _, field in ipairs{ "pages", "page_count",
+            "number_of_pages", "print_page_count",
+            "printed_page_count" } do
+        local value = tonumber(props[field])
+        if value and value > 0 then
+            info.file_pages = math.floor(value + 0.5)
+            break
+        end
     end
     if info.title == "" then info.title = nil end
     if info.authors == "" then info.authors = nil end
@@ -4024,6 +4215,8 @@ function EspacoLeituras:open_book_info()
             info.pages_source = "koreader"
         end
     end
+    info.reader_page = info.page
+    info.reader_total_pages = info.total_pages
     if info.page and info.total_pages and info.total_pages > 0 then
         -- Percentual da mesma fonte (atual/total), coerente com a tela.
         info.percent = math.max(0, math.min(100,
@@ -4238,34 +4431,40 @@ function EspacoLeituras:record_auto_progress(book, reading, page, percent,
     entry.page = reading.progressPage
     entry.percent = reading.progressPercent
     entry.totalPages = reading.progressTotalPages
-    entry.pagesSource = "koreader"
+    entry.pagesSource = book.pagesSource or "arquivo"
     entry.status = reading.status
     return true
 end
 
--- Livro cadastrado pelo KoSummy (ou ja marcado como contagem do
--- KOReader) acompanha a contagem atual do KOReader: mudou o
--- parametro de caracteres por pagina, o total se atualiza ao
--- reabrir. Livro importado do Espaco (edicao fisica) mantem as
--- paginas registradas; a contagem do KOReader vai so no progresso,
--- sinalizada com pagesSource na exportacao.
+-- Total verdadeiro do livro (v2.8.0): arquivo ou cadastro.
+-- Contagem do leitor so como provisoria sem total conhecido.
 function EspacoLeituras:sync_koreader_pages(book, info)
-    if not book or not info or not as_number(info.total_pages) then
-        return false
-    end
-    if not (book.autoRegistered or book.pagesSource == "koreader") then
-        return false
-    end
-    if book.pages ~= as_number(info.total_pages)
-       or book.pagesSource ~= "koreader" then
-        book.pages = as_number(info.total_pages)
-        book.pagesSource = "koreader"
-        stamp(book)
+    if not book or not info then return false end
+    -- v2.8.0: contagem do leitor nunca sobrescreve o total
+    -- verdadeiro. Metadado do arquivo manda; cadastro manual ou
+    -- do Constela fica; so sem nenhum dos dois o total do leitor
+    -- entra como provisorio (pagesSource leitor).
+    local file_pages = as_number(info.file_pages)
+    if file_pages and file_pages > 0 then
+        if book.pages ~= file_pages
+           or book.pagesSource ~= "arquivo" then
+            book.pages = file_pages
+            book.pagesSource = "arquivo"
+            stamp(book)
+        end
+    elseif not as_number(book.pages) then
+        local reader_total = as_number(info.reader_total_pages)
+            or as_number(info.total_pages)
+        if reader_total then
+            book.pages = reader_total
+            book.pagesSource = "leitor"
+            stamp(book)
+        end
     end
     for _, entry in ipairs(self.data.changes.newBooks or {}) do
         if tostring(entry.localId) == tostring(book.id) then
             entry.pages = book.pages
-            entry.pagesSource = "koreader"
+            entry.pagesSource = book.pagesSource
         end
     end
     return true
@@ -4286,18 +4485,27 @@ function EspacoLeituras:auto_progress(page, force, info)
     if not book then return false end
     local reading = latest_reading(book)
     if not reading or reading.status ~= "lendo" then return false end
-    -- Total sempre o atual do KOReader (o parametro de caracteres
-    -- por pagina pode ter mudado): atualiza sem apagar progresso.
-    local total = (info and as_number(info.total_pages))
-        or as_number(current.totalPages) or as_number(book.pages)
-    if info and as_number(info.total_pages) then
-        current.totalPages = as_number(info.total_pages)
-        self:sync_koreader_pages(book, info)
-    end
+    -- v2.8.0: page e pagina do leitor. Progresso gravado e
+    -- pagina verdadeira, convertida por proporcao pro total do
+    -- arquivo/cadastro. Sem total verdadeiro, grava a do leitor
+    -- com total provisorio.
+    local reader_total = (info
+            and (as_number(info.reader_total_pages)
+                 or as_number(info.total_pages)))
+        or as_number(current.totalPages)
+    if info then self:sync_koreader_pages(book, info) end
+    if reader_total then current.totalPages = reader_total end
+    local true_total = true_total_pages(book, info)
+    local total = true_total or reader_total
+        or as_number(book.pages)
+    local converted = convert_reader_page(page, reader_total,
+                                          true_total)
     local percent = info and as_number(info.percent) or nil
-    if not percent and total and total > 0 then
-        percent = page / total * 100
+    if not percent and reader_total and reader_total > 0 then
+        percent = page / reader_total * 100
     end
+    reading.readerPage = page
+    reading.readerTotalPages = reader_total
     current.lastPage = page
     current.lastPercent = percent
     if not force and current.savedPage then
@@ -4306,7 +4514,7 @@ function EspacoLeituras:auto_progress(page, force, info)
             and math.abs(percent - current.savedPercent) or 0
         if page_diff < 10 and pct_diff < 5 then return false end
     end
-    if self:record_auto_progress(book, reading, page, percent, total) then
+    if self:record_auto_progress(book, reading, converted, percent, total) then
         current.savedPage = page
         current.savedPercent = percent
         self:save_data()
@@ -4372,11 +4580,15 @@ function EspacoLeituras:auto_register_open_book(force)
             updatedAt = now_iso(),
             title = info.title,
             author = info.authors or "",
-            pages = info.total_pages,
-            pagesSource = info.pages_source or "koreader",
+            authors = split_authors(info.authors),
+            pages = info.file_pages or info.total_pages,
+            pagesSource = info.file_pages and "arquivo"
+                or "leitor",
             language = info.language,
             series = info.series,
             seriesOrder = info.series_order,
+            seriesVolume = info.series_order,
+            estantesOcultas = {},
             shelf = "biblioteca",
             format = "ebook",
             kind = "livro",
@@ -4405,11 +4617,13 @@ function EspacoLeituras:auto_register_open_book(force)
             createdAt = now_iso(),
             title = book.title,
             author = book.author,
+            authors = book.authors,
             pages = book.pages,
-            pagesSource = book.pagesSource or "koreader",
+            pagesSource = book.pagesSource,
             language = book.language,
             series = book.series,
             seriesOrder = book.seriesOrder,
+            seriesVolume = book.seriesVolume,
             status = "lendo",
             start = today(),
             auto = true,
@@ -4499,17 +4713,22 @@ function EspacoLeituras:checkin_book(book, info)
             end
         end
     end
+    -- Pagina sugerida ja convertida pra verdadeira; info sem
+    -- reader_total (veio da biblioteca) ja esta verdadeira.
+    local suggested = as_number(info.page)
+    if as_number(info.reader_total_pages) then
+        suggested = true_page(book, info)
+    end
     local draft = { emotions = {}, comment = "",
-                    page = as_number(info.page) }
+                    page = suggested }
     self:checkin_page(book, info, draft)
 end
 
 function EspacoLeituras:checkin_percent(book, page, info)
     local percent = info and as_number(info.percent) or nil
     page = as_number(page)
-    -- Pagina do check-in e a do KOReader (estavel quando ativada),
-    -- entao o total e o do KOReader, nao o da edicao registrada.
-    local total = (info and as_number(info.total_pages))
+    -- Pagina do check-in e verdadeira, total verdadeiro.
+    local total = true_total_pages(book, info)
         or tonumber(book.pages)
     if page and total and total > 0 then
         percent = math.floor(page / total * 100 + 0.5)
@@ -4525,10 +4744,19 @@ function EspacoLeituras:checkin_page(book, info, draft)
     local suggested = draft.page and tostring(draft.page)
         or (info.page and tostring(info.page) or "")
     dialog = InputDialog:new{
-        title = "Check-in (1/4) — página atual"
-            .. (info.total_pages and (" (de " .. info.total_pages .. ")") or ""),
+        title = "Check-in (1/4): página verdadeira"
+            .. ((true_total_pages(book, info)
+                 or as_number(book.pages))
+                and (" (de " .. (true_total_pages(book, info)
+                    or book.pages) .. ")") or "")
+            .. (as_number(info.reader_page)
+                and (" · leitor " .. info.reader_page
+                    .. (as_number(info.reader_total_pages)
+                        and ("/" .. info.reader_total_pages)
+                        or ""))
+                or ""),
         input = suggested,
-        input_hint = "página em que você está",
+        input_hint = "página verdadeira, ja convertida",
         input_type = "number",
         buttons = { {
             {
@@ -4558,7 +4786,7 @@ end
 
 -- Etapa 2/4: emoções (pode pular, concluindo sem marcar nenhuma).
 function EspacoLeituras:checkin_emotions(book, info, draft)
-    self:pick_emotions("Check-in (2/4) — emoções", function(emotions)
+    self:pick_emotions("Check-in (2/4): emoções", function(emotions)
         draft.emotions = emotions
         if draft.return_to_review then
             draft.return_to_review = nil
@@ -4581,7 +4809,7 @@ end
 function EspacoLeituras:checkin_comment(book, info, draft)
     local dialog
     dialog = InputDialog:new{
-        title = "Check-in (3/4) — comentário (opcional)",
+        title = "Check-in (3/4): comentário (opcional)",
         input = draft.comment or "",
         input_hint = "como tá sendo? pode deixar vazio",
         buttons = { {
@@ -4632,6 +4860,9 @@ function EspacoLeituras:save_checkin(book, page, info, emotions, comment)
     if reading and (as_number(page) or as_number(percent)) then
         if as_number(page) then reading.progressPage = page end
         if as_number(percent) then reading.progressPercent = percent end
+        reading.progressTotalPages = true_total_pages(book, info)
+            or as_number(book.pages)
+            or reading.progressTotalPages
         stamp(reading)
     end
     local changes = self.data.changes.checkins
@@ -4727,8 +4958,8 @@ function EspacoLeituras:finish_book(book)
                 if #emotions > 0 then reading.emotions = emotions end
                 self:record_reading_update(book, reading)
                 self:save_data()
-                local seal_text = seal == "hit" and " — HIT ✦"
-                    or seal == "chorume" and " — chorume"
+                local seal_text = seal == "hit" and ": HIT ✦"
+                    or seal == "chorume" and ": chorume"
                     or ""
                 show_info("Leitura finalizada, divo!\n"
                           .. (book.title or "") .. seal_text
@@ -4825,7 +5056,7 @@ function EspacoLeituras:add_book(prefill_title, on_added)
                             end)
                     else
                         show_info("Livro adicionado: " .. title
-                            .. "\nSem capa por enquanto — o placeholder "
+                            .. "\nSem capa por enquanto: o placeholder "
                             .. "segura as pontas. Dá pra adicionar por "
                             .. "link na ficha do livro.")
                         if on_added then on_added(book) end
@@ -5399,7 +5630,7 @@ function KoSummy:add_cover_by_link(book, on_done)
     self:load_data()
     local dialog
     dialog = InputDialog:new{
-        title = "Capa por link — " .. (book.title or ""),
+        title = "Capa por link: " .. (book.title or ""),
         input = as_text(book.coverUrl),
         input_hint = "cola o link direto da imagem (jpg/png)",
         buttons = { {
@@ -5449,7 +5680,7 @@ function KoSummy:cover_widget(book, w, h, opts)
             bold = true, width = w - S(20), align = "center", lines = 2,
         })
         group[#group + 1] = vspan(S(4))
-        group[#group + 1] = txt(book.author or "", 13, {
+        group[#group + 1] = txt(authors_text(book), 13, {
             color = MID_GRAY, width = w - S(20), align = "center",
         })
         if h >= S(150) then
@@ -5595,7 +5826,7 @@ function KoSummy:show_home()
                 bold = true, color = WHITE, width = text_w, lines = 2,
             })
             texts[#texts + 1] = vspan(S(4))
-            texts[#texts + 1] = txt(book.author or "", 16,
+            texts[#texts + 1] = txt(authors_text(book), 16,
                                     { color = gray(0.88), width = text_w })
             texts[#texts + 1] = vspan(S(10))
             local detail = ""
@@ -5824,12 +6055,12 @@ function KoSummy:show_about()
                         .. "sem interromper a leitura (dá pra desligar "
                         .. "aqui no Sobre).\n"
                         .. "• Check-in guiado: página, emoções, comentário "
-                        .. "e revisão — só salva quando você confirma.\n"
+                        .. "e revisão: só salva quando você confirma.\n"
                         .. "• Importar biblioteca lê o biblioteca.json; "
                         .. "Exportar gera o exportacao.json pra Summy "
                         .. "importar suas alterações no espaço.\n"
                         .. "• Citações: seleciona um trecho no livro "
-                        .. "e toca em “Salvar citação” — ela "
+                        .. "e toca em “Salvar citação”: ela "
                         .. "sincroniza com o Constela.\n"
                         .. "• Contexto (Summy): seleciona uma "
                         .. "palavra/trecho (inglês, por exemplo) e "
@@ -5851,7 +6082,7 @@ function KoSummy:show_about()
                         .. "tenta sozinho; o botão Sincronizar força "
                         .. "na hora. O token vai num arquivo "
                         .. "kosummy-sync-token.txt mandado pelo Kodrop "
-                        .. "— eu guardo, apago o arquivo e nunca mostro.\n"
+                        .. "eu guardo, apago o arquivo e nunca mostro.\n"
                         .. "• Atualizar o plugin não apaga seus dados: eles "
                         .. "vivem fora do código, em kosummy-dados.json.\n"
                         .. "• Para atualizar: com Wi-Fi, ele verifica "
@@ -5888,7 +6119,7 @@ function KoSummy:library_books()
             local ok = true
             if needle and needle ~= "" then
                 ok = normalize(book.title):find(needle, 1, true)
-                    or normalize(book.author):find(needle, 1, true)
+                    or normalize(authors_text(book)):find(needle, 1, true)
                     or normalize(book.series):find(needle, 1, true)
             end
             if ok and f.status then
@@ -6027,7 +6258,7 @@ function KoSummy:show_library(page)
                         txt(book.title or "", 14,
                             { bold = true, width = cell_w, lines = 2 }))
                     cell[#cell + 1] = fixed(cell_w, S(16),
-                        txt(book.author or "", 12,
+                        txt(authors_text(book), 12,
                             { color = MID_GRAY, width = cell_w }))
                     row[#row + 1] = fixed(cell_w, cell_h, cell)
                 else
@@ -6337,10 +6568,13 @@ local function meta_chips(book, reading, max_w)
     if book.kind == "hq" then add("HQ") end
     if type(book.series) == "string" and book.series ~= "" then
         local s = book.series
-        if (type(book.seriesOrder) == "string"
-            or type(book.seriesOrder) == "number")
-           and book.seriesOrder ~= "" then
-            s = s .. " #" .. tostring(book.seriesOrder)
+        local volume = book.seriesVolume
+        if volume == nil or volume == "" then
+            volume = book.seriesOrder
+        end
+        if (type(volume) == "string" or type(volume) == "number")
+           and volume ~= "" then
+            s = s .. " · volume " .. tostring(volume)
         end
         add(s)
     end
@@ -6379,7 +6613,7 @@ function KoSummy:show_book(book)
         group[#group + 1] = vspan(y)
         local head, head_h = header(scr, L, book.title or "", {
             back = function() self:back() end,
-            subtitle = book.author or "",
+            subtitle = authors_text(book),
             title_size = 21,
         })
         group[#group + 1] = head
@@ -6394,7 +6628,7 @@ function KoSummy:show_book(book)
         meta[#meta + 1] = txt(book.title or "", 21,
                               { bold = true, width = meta_w, lines = 2 })
         meta[#meta + 1] = vspan(S(4))
-        meta[#meta + 1] = txt("de " .. (book.author or ""), 16,
+        meta[#meta + 1] = txt("de " .. authors_text(book), 16,
                               { color = MID_GRAY, width = meta_w })
         meta[#meta + 1] = vspan(S(10))
         meta[#meta + 1] = meta_chips(book, reading, meta_w)
@@ -6495,7 +6729,7 @@ function KoSummy:show_book(book)
                 { width = L.cw - S(32), lines = 2 })
         else
             const_inner[#const_inner + 1] = txt(
-                "Ainda sem estrelas — finalize ou faça check-in marcando "
+                "Ainda sem estrelas: finalize ou faça check-in marcando "
                 .. "o que sentiu.", 15,
                 { color = MID_GRAY, width = L.cw - S(32), lines = 2 })
         end
@@ -6518,11 +6752,11 @@ function KoSummy:show_book(book)
                 local full = review
                 if reading and type(reading.reviewAlt) == "string"
                    and reading.reviewAlt ~= "" then
-                    full = full .. "\n\n— outra versão guardada "
+                    full = full .. "\n\noutra versão guardada "
                         .. "na sincronização (editada dos dois lados) "
-                        .. "—\n\n" .. reading.reviewAlt
+                        .. "-\n\n" .. reading.reviewAlt
                 end
-                show_text("Resenha — " .. (book.title or ""), full)
+                show_text("Resenha: " .. (book.title or ""), full)
             end)
         else
             review_inner[#review_inner + 1] = txt(
@@ -6594,13 +6828,13 @@ function KoSummy:show_checkins(book)
         if emo then lines[#lines + 1] = emo end
         lines[#lines + 1] = ""
     end
-    show_text("Check-ins — " .. (book.title or ""),
+    show_text("Check-ins: " .. (book.title or ""),
               table.concat(lines, "\n"))
 end
 
 function KoSummy:show_comments(book, comments)
     if #comments == 0 then
-        show_text("Conversa — " .. (book.title or ""),
+        show_text("Conversa: " .. (book.title or ""),
             "Nenhum comentário ainda.\n\nA conversa com a Summy mora no "
             .. "espaço; o que já foi conversado aparece aqui na próxima "
             .. "importação da biblioteca.")
@@ -6614,7 +6848,7 @@ function KoSummy:show_comments(book, comments)
         if lines[#lines] == "" then lines[#lines] = as_text(comment.body) end
         lines[#lines + 1] = ""
     end
-    show_text("Conversa — " .. (book.title or ""),
+    show_text("Conversa: " .. (book.title or ""),
               table.concat(lines, "\n"))
 end
 
@@ -6646,7 +6880,7 @@ function KoSummy:edit_book(book)
         title = "Editar livro",
         fields = {
             { text = as_text(book.title), hint = "Título" },
-            { text = as_text(book.author), hint = "Autor" },
+            { text = authors_text(book), hint = "Autores (separar por virgula)" },
             { text = as_number(book.pages) and tostring(book.pages) or "",
               hint = "Páginas", input_type = "number" },
             { text = as_text(book.publisher), hint = "Editora" },
@@ -6674,7 +6908,11 @@ function KoSummy:edit_book(book)
                     end
                     book.title = trim(fields[1])
                     book.author = trim(fields[2])
+                    book.authors = split_authors(book.author)
                     book.pages = tonumber(trim(fields[3]))
+                    if book.pages then
+                        book.pagesSource = "cadastro"
+                    end
                     book.publisher = trim(fields[4])
                     book.year = tonumber(trim(fields[5]))
                     book.genre = trim(fields[6])
@@ -6690,6 +6928,7 @@ function KoSummy:edit_book(book)
                         createdAt = now_iso(),
                         bookId = book.id,
                         title = book.title, author = book.author,
+                        authors = book.authors,
                         pages = book.pages, publisher = book.publisher,
                         year = book.year, genre = book.genre,
                         language = book.language,
@@ -7157,7 +7396,7 @@ function KoSummy:checkin_review(book, info, draft)
         local texts = VerticalGroup:new{ align = "left" }
         texts[#texts + 1] = txt(book.title or "", 21,
                                 { bold = true, width = text_w, lines = 3 })
-        texts[#texts + 1] = txt(book.author or "", 16,
+        texts[#texts + 1] = txt(authors_text(book), 16,
                                 { color = MID_GRAY, width = text_w })
         texts[#texts + 1] = vspan(S(14))
         texts[#texts + 1] = txt(
@@ -7224,7 +7463,7 @@ function KoSummy:checkin_edit_menu(book, info, draft)
         end
     end
     dialog = ButtonDialog:new{
-        title = "Editar check-in — " .. (book.title or ""),
+        title = "Editar check-in: " .. (book.title or ""),
         buttons = {
             { { text = "Editar página", callback = edit(function()
                 self:checkin_page(book, info, draft)
@@ -7353,6 +7592,97 @@ function KoSummy:register_highlight_dialog()
     return ok
 end
 
+-- Contexto na janela do dicionario (v2.8.0): ao lado de
+-- Destacar/Wikipedia. Toque pede contexto geral direto,
+-- segurar abre pergunta curta opcional. Dois caminhos, conforme
+-- a versao do KOReader: API nova ReaderDictionary:
+-- addToDictButtons e evento antigo DictButtonsReady. Guarda no
+-- popup evita botao duplicado se os dois existirem.
+local function dict_popup_word(popup)
+    if type(popup) ~= "table" then return nil end
+    for _, field in ipairs{ "word", "lookup_word",
+            "selected_word", "query" } do
+        if type(popup[field]) == "string"
+           and trim(popup[field]) ~= "" then
+            return trim(popup[field])
+        end
+    end
+    local results = popup.results or popup.dict_results
+    if type(results) == "table" and type(results[1]) == "table" then
+        local word = results[1].word or results[1].lookup_word
+        if type(word) == "string" and trim(word) ~= "" then
+            return trim(word)
+        end
+    end
+    return nil
+end
+
+function KoSummy:contexto_from_dict(popup, ask_question)
+    local word = dict_popup_word(popup)
+    local trecho = trim(self:current_selection())
+    if trecho == "" then trecho = word or "" end
+    if popup and popup.onClose then
+        pcall(function() popup:onClose() end)
+    elseif popup then
+        pcall(function() UIManager:close(popup) end)
+    end
+    return self:contexto_from_selection(trecho,
+        { ask_question = ask_question and true or false })
+end
+
+function KoSummy:register_dict_buttons()
+    local dictionary = self.ui and self.ui.dictionary
+    if not (dictionary and dictionary.addToDictButtons) then
+        return false
+    end
+    if self._dict_buttons_registered then return true end
+    local ok = pcall(function()
+        dictionary:addToDictButtons({
+            id = "kosummy_contexto",
+            menu_text = "Contexto (Summy)",
+            text = "Contexto",
+            callback = guarded(function(popup)
+                if popup then popup._kosummy_contexto = true end
+                self:contexto_from_dict(popup, false)
+            end),
+            hold_callback = guarded(function(popup)
+                self:contexto_from_dict(popup, true)
+            end),
+        })
+    end)
+    self._dict_buttons_registered = ok and true or nil
+    return ok
+end
+
+-- Caminho antigo: evento com a lista de botoes do popup.
+function KoSummy:onDictButtonsReady(popup, buttons)
+    pcall(function()
+        if type(buttons) ~= "table" then return end
+        if popup and popup._kosummy_contexto then return end
+        for _, row in ipairs(buttons) do
+            if type(row) == "table" then
+                for _, button in ipairs(row) do
+                    if type(button) == "table"
+                       and button.id == "kosummy_contexto" then
+                        return
+                    end
+                end
+            end
+        end
+        buttons[#buttons + 1] = { {
+            id = "kosummy_contexto",
+            text = "Contexto",
+            callback = guarded(function()
+                self:contexto_from_dict(popup, false)
+            end),
+            hold_callback = guarded(function()
+                self:contexto_from_dict(popup, true)
+            end),
+        } }
+    end)
+    return true
+end
+
 -- Hooks de leitura do registro automático. Todos blindados: erro
 -- aqui é engolido em silêncio, nunca fecha o KOReader.
 function KoSummy:onReaderReady()
@@ -7419,6 +7749,7 @@ end
 function KoSummy:init()
     pcall(function() self:onDispatcherRegisterActions() end)
     pcall(function() self:register_highlight_dialog() end)
+    pcall(function() self:register_dict_buttons() end)
     -- Auto-atualização via Kodrop: checa logo após iniciar, sem
     -- travar a abertura. Só pergunta se houver versão maior.
     pcall(function()
@@ -7449,12 +7780,49 @@ function KoSummy:addToMainMenu(menu_items)
               callback = guarded(function()
                   self:contexto_from_selection()
               end) },
+            { text = "Contexto com pergunta curta",
+              callback = guarded(function()
+                  self:contexto_from_selection(nil,
+                      { ask_question = true })
+              end) },
             { text = "Citações",
               callback = guarded(function() self:show_quotes() end) },
             { text = "Contexto: respostas da Summy",
               callback = guarded(function() self:show_contexto() end) },
         },
     }
+    -- Aba propria no topo do leitor (so com livro aberto; no
+    -- gerenciador os itens orfaos nao aparecem).
+    if self.ui and self.ui.document then
+        menu_items.kosummy_tab = { icon = "appbar.tools" }
+        menu_items.kosummy_tab_open = {
+            text = "Abrir KoSummy", sorting_hint = "kosummy_tab",
+            callback = guarded(function() self:show_home() end) }
+        menu_items.kosummy_tab_checkin = {
+            text = "Check-in do livro aberto",
+            sorting_hint = "kosummy_tab",
+            callback = guarded(function()
+                self:checkin_open_book() end) }
+        menu_items.kosummy_tab_contexto = {
+            text = "Contexto da seleção (Summy)",
+            sorting_hint = "kosummy_tab",
+            callback = guarded(function()
+                self:contexto_from_selection() end) }
+        menu_items.kosummy_tab_quote = {
+            text = "Citação do trecho selecionado",
+            sorting_hint = "kosummy_tab",
+            callback = guarded(function()
+                self:save_quote_from_selection() end) }
+        menu_items.kosummy_tab_quotes = {
+            text = "Citações", sorting_hint = "kosummy_tab",
+            callback = guarded(function()
+                self:show_quotes() end) }
+        menu_items.kosummy_tab_answers = {
+            text = "Contexto: respostas da Summy",
+            sorting_hint = "kosummy_tab",
+            callback = guarded(function()
+                self:show_contexto() end) }
+    end
 end
 
 -- Check-in do livro aberto quando ele não é reconhecido na biblioteca.
@@ -7552,6 +7920,13 @@ KoSummy._internals = {
     parse_html_cover_candidates = parse_html_cover_candidates,
     cover_search_urls = cover_search_urls,
     wifi_connected = wifi_connected,
+    convert_reader_page = convert_reader_page,
+    true_total_pages = true_total_pages,
+    true_page = true_page,
+    split_authors = split_authors,
+    authors_text = authors_text,
+    normalize_book_authors = normalize_book_authors,
+    dict_popup_word = dict_popup_word,
 }
 
 return KoSummy

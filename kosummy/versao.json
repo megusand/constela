@@ -1,6 +1,6 @@
 {
-  "version": "2.7.0",
-  "notes": "Atualização grande: Contexto (Summy) estilo X-Ray — seleciona palavra/trecho e a Summy responde pelo cofre; citações do trecho selecionado sincronizando com o Constela; Buscar capa no Skoob/Goodreads/Amazon/Google Books (capa viaja pelo link, sem arquivo pesado no cofre); check-in já vem com a página digitada; e a correção de nunca travar sem Wi-Fi.",
+  "version": "2.8.0",
+  "notes": "Pacote grande: paginas verdadeiras do arquivo/cadastro com check-in e progresso convertidos por proporcao da pagina do leitor; Contexto na janela do dicionario (toque: contexto geral, segurar: pergunta curta opcional); aba propria do KoSummy no topo do leitor; serie e volume, varios autores, estantes ocultas e nota oculta preservados na sincronizacao com o Constela, sem exibir nota.",
   "mainUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/main.lua",
   "metaUrl": "https://raw.githubusercontent.com/megusand/constela/main/kosummy/_meta.lua"
 }
